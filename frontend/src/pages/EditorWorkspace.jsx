@@ -24,6 +24,7 @@ import {
 import { Panel, PanelGroup, PanelResizeHandle } from 'react-resizable-panels';
 import { useYjsRoom } from '@/hooks/useYjsRoom';
 import { useChatSocket } from '@/hooks/useChatSocket';
+import { useVisibilityPolling } from '@/hooks/useVisibilityPolling';
 import { getLanguageOption, LANGUAGE_OPTIONS, getLanguageBoilerplate } from '@/utils/languages';
 import { executeCode } from '@/services/executionApi';
 import { Button } from '@/components/Button';
@@ -48,7 +49,7 @@ import {
   deleteFile,
 } from '@/services/filesApi';
 
-const COLORS = ['#38bdf8', '#a78bfa', '#f472b6', '#34d399', '#fbbf24'];
+const COLORS = ['#262626', '#525252', '#16a34a', '#d97706', '#dc2626'];
 
 // Supported IDE extensions mapped to languages
 const EXT_TO_LANG = {
@@ -145,7 +146,11 @@ export default function EditorWorkspace() {
   const chatContainerRef = useRef(null);
   const isNearBottomRef = useRef(true);
   const saveTimerRef = useRef(null);
+  const saveClearTimerRef = useRef(null);
   const yTextObserverRef = useRef(null);
+  const accessPollInFlightRef = useRef(false);
+  const requestsInFlightRef = useRef(false);
+  const requestRefreshTimerRef = useRef(null);
 
   // Track chat scroll position
   const handleChatScroll = useCallback((e) => {
@@ -193,7 +198,7 @@ export default function EditorWorkspace() {
             break;
           }
           if (attempt < 3) {
-            await new Promise(resolve => setTimeout(resolve, 500 * attempt));
+            await new Promise(resolve => setTimeout(resolve, 1000 * attempt));
           }
         }
       }
@@ -247,30 +252,36 @@ export default function EditorWorkspace() {
     };
   }, [isLoaded, user?.id, roomId]);
 
-  // 3. Polling: Auto-transition when approved by host
-  useEffect(() => {
-    if (hasAccess || !user || !roomId || !myRequest || removedInfo.isRemoved) return;
-
-    const interval = setInterval(async () => {
-      try {
-        const roomData = await fetchRoomById(roomId, user.id);
-        if (roomData) {
-          const isCollaborator = roomData.ownerId === user.id ||
-            roomData.collaborators?.some(collaborator =>
-              (typeof collaborator === 'string' ? collaborator : collaborator.userId) === user.id
-            );
-          if (isCollaborator) {
-            setRoom(roomData);
-            setHasAccess(true);
-          }
+  // 3. Polling: Auto-transition when approved by host (10s while tab visible)
+  const checkPendingAccess = useCallback(async () => {
+    if (!user?.id || !roomId || accessPollInFlightRef.current) return;
+    accessPollInFlightRef.current = true;
+    try {
+      const roomData = await fetchRoomById(roomId, user.id);
+      if (roomData) {
+        const isCollaborator = roomData.ownerId === user.id ||
+          roomData.collaborators?.some(collaborator =>
+            (typeof collaborator === 'string' ? collaborator : collaborator.userId) === user.id
+          );
+        if (isCollaborator) {
+          setRoom(roomData);
+          setHasAccess(true);
         }
-      } catch (err) {
+      }
+    } catch (err) {
+      if (err?.response?.status !== 403) {
         console.error('Polling room status failed:', err);
       }
-    }, 3000);
+    } finally {
+      accessPollInFlightRef.current = false;
+    }
+  }, [user?.id, roomId]);
 
-    return () => clearInterval(interval);
-  }, [hasAccess, user?.id, roomId, myRequest, removedInfo.isRemoved]);
+  useVisibilityPolling(checkPendingAccess, 10000, {
+    enabled: Boolean(!hasAccess && user && roomId && myRequest && !removedInfo.isRemoved),
+    immediate: false,
+    focusCooldownMs: 4000,
+  });
 
   const handleSendRequest = async () => {
     if (!user || !room) return;
@@ -311,6 +322,27 @@ export default function EditorWorkspace() {
       setIsSendingRequest(false);
     }
   };
+
+  const loadPendingRequests = useCallback(async () => {
+    if (!user?.id || !roomId || requestsInFlightRef.current) return;
+    requestsInFlightRef.current = true;
+    try {
+      const requests = await fetchRoomRequests(roomId, user.id);
+      setPendingRequests(requests);
+    } catch (err) {
+      console.error('Failed to load requests:', err);
+    } finally {
+      requestsInFlightRef.current = false;
+    }
+  }, [roomId, user?.id]);
+
+  const handleRequestUpdated = useCallback(() => {
+    if (!user?.id || !room || room.ownerId !== user.id || !hasAccess || removedInfo.isRemoved) return;
+    if (requestRefreshTimerRef.current) clearTimeout(requestRefreshTimerRef.current);
+    requestRefreshTimerRef.current = setTimeout(() => {
+      loadPendingRequests();
+    }, 400);
+  }, [user?.id, room, hasAccess, removedInfo.isRemoved, loadPendingRequests]);
 
   // Real-time socket callbacks
   const handleMemberUpdated = useCallback(({ roomId: eventRoomId, collaborator }) => {
@@ -469,7 +501,7 @@ export default function EditorWorkspace() {
       setOutput('');
       setOutputErr(`[Compilation Error]\n${data.compileError}`);
     } else {
-      const timeInfo = data.executionTimeMs !== undefined 
+      const timeInfo = data.executionTimeMs !== undefined
         ? `\n\n[Process completed in ${data.executionTimeMs}ms with exit code ${data.exitCode}]`
         : '';
       setOutput((data.stdout || '') + (data.stdout ? '' : 'Program finished with no output.') + timeInfo);
@@ -490,6 +522,7 @@ export default function EditorWorkspace() {
       onMemberRemoved: handleMemberRemoved,
       onRoomRemoved: handleRoomRemoved,
       onCodeOutput: handleRemoteCodeOutput,
+      onRequestUpdated: handleRequestUpdated,
     }
   );
 
@@ -623,12 +656,13 @@ export default function EditorWorkspace() {
           updateFile(file.id, roomId, { content: ytext.toString() }).then(() => {
             setIsSaving(false);
             setLastSaved(new Date());
-            setTimeout(() => setLastSaved(null), 3000);
+            if (saveClearTimerRef.current) clearTimeout(saveClearTimerRef.current);
+            saveClearTimerRef.current = setTimeout(() => setLastSaved(null), 2500);
           }).catch(err => {
             console.error('Autosave failed:', err);
             setIsSaving(false);
           });
-        }, 2000);
+        }, 4000);
       }
     };
     ytext.observe(onYTextChange);
@@ -667,6 +701,12 @@ export default function EditorWorkspace() {
       }
       if (saveTimerRef.current) {
         clearTimeout(saveTimerRef.current);
+      }
+      if (saveClearTimerRef.current) {
+        clearTimeout(saveClearTimerRef.current);
+      }
+      if (requestRefreshTimerRef.current) {
+        clearTimeout(requestRefreshTimerRef.current);
       }
       if (modelRef.current) {
         modelRef.current.dispose();
@@ -764,7 +804,7 @@ export default function EditorWorkspace() {
 
     try {
       const chosenLang = detectLangFromFilename(cleanName);
-      
+
       const updatedFile = await updateFile(fileToRename.id, roomId, {
         filename: cleanName,
         language: chosenLang,
@@ -772,7 +812,7 @@ export default function EditorWorkspace() {
 
       // Update local state
       setFiles(prev => prev.map(f => f.id === updatedFile.id ? updatedFile : f));
-      
+
       // Update Yjs language map
       if (doc && langs) {
         doc.transact(() => {
@@ -812,18 +852,13 @@ export default function EditorWorkspace() {
     }
   };
 
-  // Refresh pending requests
-  useEffect(() => {
-    if (!user?.id || !room || room.ownerId !== user.id || !hasAccess || removedInfo.isRemoved) return;
-
-    loadPendingRequests();
-
-    const interval = setInterval(() => {
-      loadPendingRequests();
-    }, 3000);
-
-    return () => clearInterval(interval);
-  }, [user?.id, room?.ownerId, roomId, hasAccess, removedInfo.isRemoved]);
+  // Refresh pending requests: Socket-pushed updates + fallback visibility polling (10s when open, 25s when closed)
+  const hostRequestsPollDelay = showPending ? 10000 : 25000;
+  useVisibilityPolling(loadPendingRequests, hostRequestsPollDelay, {
+    enabled: Boolean(user?.id && room && room.ownerId === user.id && hasAccess && !removedInfo.isRemoved),
+    immediate: true,
+    focusCooldownMs: 5000,
+  });
 
   // Sync Monaco editor options when mute status changes
   useEffect(() => {
@@ -917,7 +952,7 @@ export default function EditorWorkspace() {
         setOutput('');
         setOutputErr(`[Compilation Error]\n${response.compileError}`);
       } else {
-        const timeInfo = response.executionTimeMs !== undefined 
+        const timeInfo = response.executionTimeMs !== undefined
           ? `\n\n[Process completed in ${response.executionTimeMs}ms with exit code ${response.exitCode}]`
           : '';
         setOutput((response.stdout || '') + (response.stdout ? '' : 'Program finished with no output.') + timeInfo);
@@ -936,26 +971,17 @@ export default function EditorWorkspace() {
     }
   };
 
-  const loadPendingRequests = async () => {
-    if (!user?.id) return;
-    try {
-      const requests = await fetchRoomRequests(roomId, user.id);
-      setPendingRequests(requests);
-    } catch (err) {
-      console.error('Failed to load requests:', err);
-    }
-  };
-
   if (removedInfo.isRemoved) {
     return (
-      <div className="flex h-screen items-center justify-center bg-zinc-950 text-white p-4">
-        <Card className="max-w-md w-full p-8 text-center" glass>
-          <div className="w-16 h-16 rounded-full bg-red-500/10 flex items-center justify-center mx-auto mb-6 text-red-500">
+      <div className="flex h-screen items-center justify-center bg-[#f3f3f5] text-[#262626] p-4 relative overflow-hidden">
+        <div className="absolute inset-0 pointer-events-none bg-[radial-gradient(circle_at_50%_0%,rgba(0,0,0,0.03),transparent_65%)]" />
+        <Card className="max-w-md w-full p-8 text-center relative z-10" glass>
+          <div className="w-16 h-16 rounded-full bg-[#fef2f2] border border-[#fecaca] flex items-center justify-center mx-auto mb-6 text-[#dc2626]">
             <LogOut className="w-8 h-8" />
           </div>
-          <h2 className="text-2xl font-bold text-white mb-2">Removed from Room</h2>
-          <p className="text-zinc-400 mb-6">
-            You were removed from the room by <strong className="text-white">{removedInfo.hostName}</strong>.
+          <h2 className="text-2xl font-bold text-[#262626] mb-2">Removed from Room</h2>
+          <p className="text-[#525252] mb-6">
+            You were removed from the room by <strong className="text-[#262626]">{removedInfo.hostName}</strong>.
           </p>
           <Link to="/dashboard" className="w-full block">
             <Button variant="primary" className="w-full">
@@ -969,10 +995,11 @@ export default function EditorWorkspace() {
 
   if (checkingAccess || (hasAccess && isSyncing)) {
     return (
-      <div className="flex h-screen items-center justify-center bg-zinc-950 text-white">
-        <div className="flex flex-col items-center gap-4">
-          <div className="h-12 w-12 animate-spin rounded-full border-4 border-blue-600 border-t-transparent" />
-          <p className="text-zinc-400 animate-pulse">
+      <div className="flex h-screen items-center justify-center bg-[#f3f3f5] text-[#262626] relative overflow-hidden">
+        <div className="absolute inset-0 pointer-events-none bg-[radial-gradient(circle_at_50%_0%,rgba(0,0,0,0.03),transparent_65%)]" />
+        <div className="flex flex-col items-center gap-4 relative z-10">
+          <div className="h-12 w-12 animate-spin rounded-full border-4 border-[#262626] border-t-transparent shadow-xs" />
+          <p className="text-[#525252] animate-pulse">
             {checkingAccess ? 'Verifying access permissions...' : 'Initializing workspace...'}
           </p>
         </div>
@@ -982,13 +1009,14 @@ export default function EditorWorkspace() {
 
   if (!room) {
     return (
-      <div className="flex h-screen items-center justify-center bg-zinc-950 text-white p-4">
-        <Card className="max-w-md w-full p-8 text-center" glass>
-          <div className="w-16 h-16 rounded-full bg-red-500/10 flex items-center justify-center mx-auto mb-6 text-red-500">
+      <div className="flex h-screen items-center justify-center bg-[#f3f3f5] text-[#262626] p-4 relative overflow-hidden">
+        <div className="absolute inset-0 pointer-events-none bg-[radial-gradient(circle_at_50%_0%,rgba(0,0,0,0.03),transparent_65%)]" />
+        <Card className="max-w-md w-full p-8 text-center relative z-10" glass>
+          <div className="w-16 h-16 rounded-full bg-[#fef2f2] border border-[#fecaca] flex items-center justify-center mx-auto mb-6 text-[#dc2626]">
             <Lock className="w-8 h-8" />
           </div>
-          <h2 className="text-2xl font-bold text-white mb-2">Room Not Found</h2>
-          <p className="text-zinc-400 mb-6">
+          <h2 className="text-2xl font-bold text-[#262626] mb-2">Room Not Found</h2>
+          <p className="text-[#525252] mb-6">
             The room code may be incorrect, or the room may have been deleted.
           </p>
           <div className="flex flex-col gap-3">
@@ -1008,43 +1036,44 @@ export default function EditorWorkspace() {
 
   if (!hasAccess) {
     return (
-      <div className="flex h-screen items-center justify-center bg-zinc-950 text-white p-4">
-        <Card className="max-w-md w-full p-8 text-center" glass>
+      <div className="flex h-screen items-center justify-center bg-[#f3f3f5] text-[#262626] p-4 relative overflow-hidden">
+        <div className="absolute inset-0 pointer-events-none bg-[radial-gradient(circle_at_50%_0%,rgba(0,0,0,0.03),transparent_65%)]" />
+        <Card className="max-w-md w-full p-8 text-center relative z-10" glass>
           {myRequest ? (
             <>
-              <div className="w-16 h-16 rounded-full bg-amber-500/10 flex items-center justify-center mx-auto mb-6 text-amber-500">
+              <div className="w-16 h-16 rounded-full bg-[#fffbeb] border border-[#fde68a] flex items-center justify-center mx-auto mb-6 text-[#d97706]">
                 <Clock className="w-8 h-8 animate-pulse" />
               </div>
-              <h2 className="text-2xl font-bold text-white mb-2">Access Pending</h2>
-              <p className="text-zinc-400 mb-6">
+              <h2 className="text-2xl font-bold text-[#262626] mb-2">Access Pending</h2>
+              <p className="text-[#525252] mb-6">
                 Waiting for the host to approve your request to join <strong>{room.name}</strong>.
               </p>
 
-              <div className="bg-white/5 border border-white/10 rounded-xl p-4 mb-6 text-left space-y-2">
+              <div className="bg-[#f7f7f8] border border-[#e2e2e6] rounded-xl p-4 mb-6 text-left space-y-2">
                 <div className="flex justify-between text-sm">
-                  <span className="text-zinc-500">Room Name:</span>
-                  <span className="text-white font-medium">{room.name}</span>
+                  <span className="text-[#737373]">Room Name:</span>
+                  <span className="text-[#262626] font-medium">{room.name}</span>
                 </div>
                 <div className="flex justify-between text-sm">
-                  <span className="text-zinc-500">Language:</span>
-                  <span className="text-white uppercase font-mono">{room.language || 'javascript'}</span>
+                  <span className="text-[#737373]">Language:</span>
+                  <span className="text-[#262626] uppercase font-mono font-semibold">{room.language || 'javascript'}</span>
                 </div>
                 <div className="flex justify-between text-sm">
-                  <span className="text-zinc-500">Host:</span>
-                  <span className="text-white font-medium font-mono text-xs">
+                  <span className="text-[#737373]">Host:</span>
+                  <span className="text-[#262626] font-medium font-mono text-xs">
                     {room.ownerName && room.ownerName !== 'Unknown' ? room.ownerName : room.ownerId}
                   </span>
                 </div>
               </div>
 
               {requestError && (
-                <p className="text-red-400 text-sm mb-4">{requestError}</p>
+                <p className="text-[#dc2626] text-sm mb-4">{requestError}</p>
               )}
 
               <div className="flex flex-col gap-2">
                 <Button
                   variant="ghost"
-                  className="bg-red-500/10 text-red-400 hover:bg-red-500/20"
+                  className="bg-[#fef2f2] text-[#dc2626] border border-[#fecaca] hover:bg-[#dc2626] hover:text-white"
                   onClick={handleCancelRequest}
                   disabled={isSendingRequest}
                 >
@@ -1059,11 +1088,11 @@ export default function EditorWorkspace() {
             </>
           ) : (
             <>
-              <div className="w-16 h-16 rounded-full bg-amber-500/10 flex items-center justify-center mx-auto mb-6 text-amber-500">
+              <div className="w-16 h-16 rounded-full bg-[#efeff2] border border-[#e2e2e6] flex items-center justify-center mx-auto mb-6 text-[#262626]">
                 <Lock className="w-8 h-8" />
               </div>
-              <h2 className="text-2xl font-bold text-white mb-2">Room Code Required</h2>
-              <p className="text-zinc-400 mb-6">
+              <h2 className="text-2xl font-bold text-[#262626] mb-2">Room Code Required</h2>
+              <p className="text-[#525252] mb-6">
                 Direct URL joining is disabled. To join this room, please ask the host for the 6-character <strong>Room Code</strong> and enter it in the <strong>Join Room</strong> modal on your Dashboard.
               </p>
 
@@ -1080,18 +1109,18 @@ export default function EditorWorkspace() {
   }
 
   return (
-    <div className="flex h-screen flex-col bg-zinc-950 text-zinc-100">
-      <header className="flex items-center gap-4 border-b border-zinc-800 bg-zinc-900/50 backdrop-blur-xl px-6 py-3">
-        <Link to="/dashboard" className="flex items-center gap-2 text-zinc-400 hover:text-white transition-colors">
+    <div className="flex h-screen flex-col bg-[#f3f3f5] text-[#262626]">
+      <header className="flex items-center gap-4 border-b border-[#e2e2e6] bg-[#ffffff] px-6 py-3 shadow-2xs">
+        <Link to="/dashboard" className="flex items-center gap-2 text-[#525252] hover:text-[#262626] transition-colors">
           <ChevronLeft className="w-5 h-5" />
           <span className="font-semibold">Back</span>
         </Link>
 
-        <div className="h-6 w-px bg-zinc-800" />
+        <div className="h-6 w-px bg-[#e2e2e6]" />
 
         <div className="flex items-center gap-2">
-          <span className="text-zinc-500 font-mono text-sm">ROOM CODE:</span>
-          <code className="bg-zinc-800 px-2 py-1 rounded text-amber-200 text-sm font-mono tracking-wider font-bold">{roomId}</code>
+          <span className="text-[#737373] font-mono text-sm">ROOM CODE:</span>
+          <code className="bg-[#f4f4f6] border border-[#d4d4d8] px-2.5 py-1 rounded-lg text-[#262626] text-sm font-mono tracking-wider font-bold">{roomId}</code>
         </div>
 
         {room?.ownerId === user?.id && (
@@ -1100,6 +1129,7 @@ export default function EditorWorkspace() {
               variant="secondary"
               size="sm"
               onClick={handleCopyInvite}
+              className="bg-[#f0fdfa] text-[#0f766e] border-[#99f6e4] hover:bg-[#ccfbf1]"
             >
               Invite
             </Button>
@@ -1108,12 +1138,12 @@ export default function EditorWorkspace() {
               variant="secondary"
               size="sm"
               onClick={() => setShowPending(!showPending)}
-              className="gap-2 relative"
+              className="gap-2 relative bg-[#f4f4f6] text-[#262626] border-[#d4d4d8] hover:bg-[#e7e7ec]"
             >
               <Users className="w-4 h-4" />
               Requests
               {pendingRequests.length > 0 && (
-                <span className="absolute -top-2 -right-2 bg-red-500 text-white text-[10px] min-w-[18px] h-[18px] px-1 rounded-full flex items-center justify-center font-semibold">
+                <span className="absolute -top-2 -right-2 bg-[#d97706] text-white text-[10px] min-w-[18px] h-[18px] px-1 rounded-full flex items-center justify-center font-semibold shadow-xs">
                   {pendingRequests.length}
                 </span>
               )}
@@ -1122,27 +1152,27 @@ export default function EditorWorkspace() {
         )}
 
         {showPending && (
-          <div className="absolute top-14 left-0 w-70 bg-zinc-900 border border-zinc-800 rounded-xl shadow-2xl overflow-hidden z-50">
-            <div className="px-4 py-3 border-b border-zinc-800">
-              <h3 className="text-sm font-semibold text-white">
+          <div className="absolute top-14 left-0 w-70 bg-[#ffffff] border border-[#e2e2e6] rounded-xl shadow-[0_16px_40px_rgba(0,0,0,0.08)] overflow-hidden z-50">
+            <div className="px-4 py-3 border-b border-[#e2e2e6] bg-[#f7f7f8]">
+              <h3 className="text-sm font-semibold text-[#262626]">
                 Pending Requests
               </h3>
             </div>
 
             {pendingRequests.length === 0 ? (
-              <div className="p-4 text-sm text-zinc-400">
+              <div className="p-4 text-sm text-[#737373]">
                 No pending requests
               </div>
             ) : (
               pendingRequests.map((req) => (
                 <div
                   key={req._id || req.id}
-                  className="p-4 border-b border-zinc-800"
+                  className="p-4 border-b border-[#e2e2e6]"
                 >
-                  <p className="text-white text-sm font-medium">
+                  <p className="text-[#262626] text-sm font-medium">
                     {req.userName}
                   </p>
-                  <p className="text-zinc-500 text-xs mt-1">
+                  <p className="text-[#737373] text-xs mt-1">
                     wants to join this room
                   </p>
 
@@ -1156,7 +1186,7 @@ export default function EditorWorkspace() {
                           console.error(err);
                         }
                       }}
-                      className="px-3 py-1 text-xs rounded-lg bg-green-600 hover:bg-green-700 text-white"
+                      className="px-3 py-1 text-xs rounded-lg bg-[#16a34a] hover:bg-[#15803d] text-white font-medium cursor-pointer shadow-xs"
                     >
                       Accept
                     </button>
@@ -1170,7 +1200,7 @@ export default function EditorWorkspace() {
                           console.error(err);
                         }
                       }}
-                      className="px-3 py-1 text-xs rounded-lg bg-red-600 hover:bg-red-700 text-white"
+                      className="px-3 py-1 text-xs rounded-lg bg-[#fef2f2] hover:bg-[#dc2626] text-[#dc2626] hover:text-white border border-[#fecaca] font-medium cursor-pointer shadow-xs transition-colors"
                     >
                       Reject
                     </button>
@@ -1183,7 +1213,7 @@ export default function EditorWorkspace() {
 
         <div className="ml-auto flex items-center gap-3">
           {isMuted && (
-            <span className="px-2.5 py-1 text-xs rounded-md bg-amber-500/10 text-amber-400 border border-amber-500/20 flex items-center gap-1 font-medium">
+            <span className="px-2.5 py-1 text-xs rounded-md bg-[#fffbeb] text-[#b45309] border border-[#fde68a] flex items-center gap-1 font-medium">
               🔇 Read-only (Muted by Host)
             </span>
           )}
@@ -1192,16 +1222,14 @@ export default function EditorWorkspace() {
               variant="secondary"
               size="sm"
               onClick={() => setChatOpen(true)}
-              className="gap-2"
+              className="gap-2 bg-[#f4f4f6] text-[#262626] border-[#d4d4d8] hover:bg-[#e7e7ec]"
             >
               <MessageSquare className="w-4 h-4" />
               Chat
             </Button>
           )}
 
-
-
-          <Button size="sm" onClick={handleRun} disabled={running} className="gap-2 bg-green-600 hover:bg-green-700 border-none">
+          <Button size="sm" onClick={handleRun} disabled={running} className="gap-2 bg-[#16a34a] hover:bg-[#15803d] text-white border-none shadow-sm">
             <Play className="w-4 h-4" />
             {running ? 'Running...' : 'Run'}
           </Button>
@@ -1210,15 +1238,15 @@ export default function EditorWorkspace() {
 
       <PanelGroup direction="horizontal" className="flex-1">
         {/* Left Side: Multi-File Explorer & Collaborators */}
-        <Panel defaultSize={20} minSize={15} className="border-r border-zinc-800 bg-zinc-900/30">
+        <Panel defaultSize={20} minSize={15} className="border-r border-[#dfdfe4] bg-[#efeff2]">
           <div className="flex flex-col h-full">
 
             {/* Multi-File Explorer Section */}
-            <div className="p-4 border-b border-zinc-800">
+            <div className="p-4 border-b border-[#dfdfe4]">
               <div className="flex items-center justify-between mb-3">
                 <div className="flex items-center gap-2">
-                  <Folder className="w-4 h-4 text-indigo-400" />
-                  <h3 className="text-xs font-semibold text-zinc-400 uppercase tracking-wider">Files ({files.length})</h3>
+                  <Folder className="w-4 h-4 text-[#262626]" />
+                  <h3 className="text-xs font-semibold text-[#525252] uppercase tracking-wider">Files ({files.length})</h3>
                 </div>
                 <button
                   onClick={() => {
@@ -1226,7 +1254,7 @@ export default function EditorWorkspace() {
                     setNewFileName('');
                     setShowNewFileModal(true);
                   }}
-                  className="p-1 rounded-md bg-indigo-600/20 hover:bg-indigo-600/30 text-indigo-400 hover:text-indigo-300 transition text-xs flex items-center gap-1 font-medium cursor-pointer"
+                  className="p-1 rounded-md bg-[#262626] hover:bg-[#3f3f46] text-white transition text-xs flex items-center gap-1 font-medium cursor-pointer"
                   title="New File"
                 >
                   <Plus className="w-3.5 h-3.5" />
@@ -1242,17 +1270,17 @@ export default function EditorWorkspace() {
                       key={file.id}
                       onClick={() => setActiveFileId(file.id)}
                       className={`group flex items-center justify-between px-2.5 py-1.5 rounded-lg cursor-pointer text-xs transition border ${isActive
-                          ? 'bg-indigo-600/20 text-indigo-300 border-indigo-500/40 font-medium'
-                          : 'text-zinc-400 hover:text-zinc-200 hover:bg-zinc-800/60 border-transparent'
+                        ? 'bg-[#ffffff] text-[#262626] border-[#d4d4d8] shadow-xs font-semibold'
+                        : 'text-[#525252] hover:text-[#262626] hover:bg-[#e5e5ea] border-transparent'
                         }`}
                     >
                       <div className="flex items-center gap-2 min-w-0">
-                        <FileCode className={`w-3.5 h-3.5 shrink-0 ${isActive ? 'text-indigo-400' : 'text-zinc-500'}`} />
+                        <FileCode className={`w-3.5 h-3.5 shrink-0 ${isActive ? 'text-[#262626]' : 'text-[#737373]'}`} />
                         <span className="truncate">{file.filename}</span>
                       </div>
 
                       <div className="flex items-center gap-1.5">
-                        <span className="text-[10px] uppercase font-mono text-zinc-500 px-1 py-0.5 rounded bg-zinc-800/50">
+                        <span className={`text-[10px] uppercase font-mono px-1 py-0.5 rounded border ${isActive ? 'text-[#262626] bg-[#f4f4f6] border-[#d4d4d8]' : 'text-[#525252] bg-[#ffffff]/70 border-[#dfdfe4]'}`}>
                           {file.language || 'code'}
                         </span>
                         <div className="opacity-0 group-hover:opacity-100 transition flex items-center">
@@ -1264,7 +1292,7 @@ export default function EditorWorkspace() {
                               setRenameFileName(file.filename);
                               setShowRenameFileModal(true);
                             }}
-                            className="text-zinc-500 hover:text-blue-400 p-0.5 rounded hover:bg-zinc-800 mr-0.5"
+                            className="text-[#525252] hover:text-[#262626] hover:bg-[#e5e5ea] p-0.5 rounded mr-0.5"
                             title="Rename file"
                           >
                             <Edit2 className="w-3 h-3" />
@@ -1276,7 +1304,7 @@ export default function EditorWorkspace() {
                                 e.stopPropagation();
                                 setFileToDelete(file);
                               }}
-                              className="text-zinc-500 hover:text-red-400 p-0.5 rounded hover:bg-zinc-800"
+                              className="text-[#dc2626] hover:bg-[#dc2626] hover:text-white p-0.5 rounded transition-colors"
                               title="Delete file"
                             >
                               <Trash2 className="w-3 h-3" />
@@ -1292,7 +1320,7 @@ export default function EditorWorkspace() {
 
             {/* Collaborators Section */}
             <div className="flex-1 p-4 overflow-y-auto">
-              <h3 className="text-xs font-semibold text-zinc-500 uppercase tracking-widest mb-4">Collaborators ({awareUsers.length})</h3>
+              <h3 className="text-xs font-semibold text-[#525252] uppercase tracking-widest mb-4">Collaborators ({awareUsers.length})</h3>
               <div className="space-y-3">
                 {awareUsers.map((u) => {
                   const isTargetMuted = isUserMuted(u.userId);
@@ -1304,23 +1332,23 @@ export default function EditorWorkspace() {
                       <div className="flex items-center gap-3 min-w-0">
                         <div className="relative shrink-0">
                           <div
-                            className="w-8 h-8 rounded-full flex items-center justify-center text-xs font-bold text-white shadow-lg"
+                            className="w-8 h-8 rounded-full flex items-center justify-center text-xs font-bold text-white shadow-sm"
                             style={{ background: `linear-gradient(135deg, ${u.color}, ${u.color}dd)` }}
                           >
                             {u.name.charAt(0).toUpperCase()}
                           </div>
-                          <div className="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 bg-green-500 border-2 border-zinc-900 rounded-full" />
+                          <div className="absolute -bottom-0.5 -right-0.5 w-2.5 h-2.5 bg-[#16a34a] border-2 border-[#efeff2] rounded-full" />
                         </div>
                         <div className="flex flex-col min-w-0">
-                          <span className="text-sm text-zinc-300 truncate flex items-center gap-1.5">
+                          <span className="text-sm text-[#262626] truncate flex items-center gap-1.5">
                             {u.name}
-                            {isSelf && <span className="text-[10px] text-zinc-500">(You)</span>}
+                            {isSelf && <span className="text-[10px] text-[#737373]">(You)</span>}
                             {u.userId === room?.ownerId && (
-                              <span className="text-[10px] bg-blue-500/20 text-blue-400 px-1 rounded border border-blue-500/30">Host</span>
+                              <span className="text-[10px] bg-[#ffffff] text-[#262626] px-1.5 py-0.5 rounded border border-[#d4d4d8] font-medium">Host</span>
                             )}
                           </span>
                           {isTargetMuted && (
-                            <span className="text-[10px] text-amber-400 flex items-center gap-0.5">
+                            <span className="text-[10px] text-[#b45309] flex items-center gap-0.5">
                               🔇 Muted
                             </span>
                           )}
@@ -1332,20 +1360,20 @@ export default function EditorWorkspace() {
                         <div className="relative group/menu">
                           <button
                             type="button"
-                            className="text-zinc-400 hover:text-white px-2 py-1 rounded hover:bg-zinc-800 transition cursor-pointer text-xs font-bold"
+                            className="text-[#525252] hover:text-[#262626] px-2 py-1 rounded hover:bg-[#e5e5ea] transition cursor-pointer text-xs font-bold"
                             title="Collaborator Options"
                           >
                             ⋮
                           </button>
 
-                          <div className="absolute right-0 top-full mt-1 w-36 bg-zinc-900 border border-zinc-700 rounded-lg shadow-xl opacity-0 invisible group-hover/menu:opacity-100 group-hover/menu:visible transition-all duration-200 z-50 overflow-hidden">
+                          <div className="absolute right-0 top-full mt-1 w-36 bg-[#ffffff] border border-[#e2e2e6] rounded-xl shadow-[0_12px_32px_rgba(0,0,0,0.08)] opacity-0 invisible group-hover/menu:opacity-100 group-hover/menu:visible transition-all duration-200 z-50 overflow-hidden">
                             <button
                               type="button"
                               onClick={() => handleToggleMute(u.userId, !isTargetMuted)}
                               disabled={actionLoading}
                               className={`w-full text-left px-3 py-2 text-xs flex items-center gap-2 transition cursor-pointer ${isTargetMuted
-                                ? 'bg-blue-600/20 text-blue-400 font-medium hover:bg-blue-600/30'
-                                : 'text-zinc-200 hover:bg-zinc-800'
+                                ? 'bg-[#fffbeb] text-[#b45309] font-medium hover:bg-[#fef3c7]'
+                                : 'text-[#525252] hover:bg-[#f4f4f6] hover:text-[#262626]'
                                 }`}
                             >
                               {isTargetMuted ? '🔊 Unmute' : '🔇 Mute'}
@@ -1354,7 +1382,7 @@ export default function EditorWorkspace() {
                               type="button"
                               onClick={() => { setSelectedCollaborator(u); setShowRemoveModal(true); }}
                               disabled={actionLoading}
-                              className="w-full text-left px-3 py-2 text-xs text-red-400 hover:bg-red-600 hover:text-white flex items-center gap-2 transition border-t border-zinc-800 cursor-pointer"
+                              className="w-full text-left px-3 py-2 text-xs text-[#dc2626] bg-[#fef2f2] hover:bg-[#dc2626] hover:text-white flex items-center gap-2 transition border-t border-[#e2e2e6] cursor-pointer"
                             >
                               🗑 Remove
                             </button>
@@ -1369,22 +1397,22 @@ export default function EditorWorkspace() {
           </div>
         </Panel>
 
-        <PanelResizeHandle className="w-px bg-zinc-800" />
+        <PanelResizeHandle className="w-px bg-[#dcdce0] hover:bg-[#262626] transition-colors" />
 
         {/* Middle: Editor */}
         <Panel defaultSize={chatOpen ? 55 : 80}>
-          <div className="h-full relative">
+          <div className="h-full relative bg-[#ffffff]">
             {/* Autosave Indicator Overlay */}
             {(isSaving || lastSaved) && (
-              <div className="absolute top-2 right-6 z-50 px-2 py-1 bg-zinc-800/80 backdrop-blur border border-zinc-700 rounded text-[10px] uppercase font-bold tracking-wider text-zinc-400 flex items-center gap-1.5 shadow-lg animate-in fade-in zoom-in duration-200">
+              <div className="absolute top-2 right-6 z-50 px-2 py-1 bg-[#ffffff]/95 backdrop-blur border border-[#e2e2e6] rounded-lg text-[10px] uppercase font-bold tracking-wider text-[#525252] flex items-center gap-1.5 shadow-xs animate-in fade-in zoom-in duration-200">
                 {isSaving ? (
                   <>
-                    <div className="w-2 h-2 rounded-full border-2 border-indigo-400 border-t-transparent animate-spin" />
+                    <div className="w-2 h-2 rounded-full border-2 border-[#262626] border-t-transparent animate-spin" />
                     Saving...
                   </>
                 ) : (
                   <>
-                    <div className="w-1.5 h-1.5 rounded-full bg-green-500" />
+                    <div className="w-1.5 h-1.5 rounded-full bg-[#16a34a]" />
                     Saved
                   </>
                 )}
@@ -1392,7 +1420,7 @@ export default function EditorWorkspace() {
             )}
             <Editor
               height="100%"
-              theme="vs-dark"
+              theme="light"
               language={activeLanguage}
               onMount={handleEditorMount}
               options={{
@@ -1411,15 +1439,15 @@ export default function EditorWorkspace() {
 
         {chatOpen && (
           <>
-            <PanelResizeHandle className="w-px bg-zinc-800" />
-            <Panel defaultSize={25} minSize={20} className="bg-zinc-900/50 border-l border-zinc-800">
+            <PanelResizeHandle className="w-px bg-[#dcdce0] hover:bg-[#262626] transition-colors" />
+            <Panel defaultSize={25} minSize={20} className="bg-[#f3f3f5] border-l border-[#e2e2e6]">
               <div className="flex flex-col h-full">
-                <div className="p-4 border-b border-zinc-800 flex items-center justify-between">
+                <div className="p-4 border-b border-[#e2e2e6] bg-[#ffffff] flex items-center justify-between">
                   <div className="flex items-center gap-2">
-                    <MessageSquare className="w-4 h-4 text-blue-400" />
-                    <span className="text-sm font-semibold">Live Chat</span>
+                    <MessageSquare className="w-4 h-4 text-[#262626]" />
+                    <span className="text-sm font-semibold text-[#262626]">Live Chat</span>
                   </div>
-                  <button onClick={() => setChatOpen(false)} className="text-zinc-500 hover:text-white">×</button>
+                  <button onClick={() => setChatOpen(false)} className="text-[#737373] hover:text-[#262626] cursor-pointer">×</button>
                 </div>
 
                 <div
@@ -1429,8 +1457,8 @@ export default function EditorWorkspace() {
                 >
                   {messages.map((m, i) => (
                     <div key={i} className={`flex flex-col ${m.user === displayName ? 'items-end' : 'items-start'}`}>
-                      <span className="text-[10px] text-zinc-500 mb-1">{m.user}</span>
-                      <div className={`max-w-[85%] p-3 rounded-2xl text-sm ${m.user === displayName ? 'bg-blue-600 text-white rounded-tr-none' : 'bg-zinc-800 text-zinc-200 rounded-tl-none'
+                      <span className="text-[10px] text-[#737373] mb-1">{m.user}</span>
+                      <div className={`max-w-[85%] p-3 rounded-2xl text-sm ${m.user === displayName ? 'bg-[#262626] text-white font-medium rounded-tr-none shadow-xs' : 'bg-[#ffffff] border border-[#e2e2e6] text-[#262626] rounded-tl-none shadow-2xs'
                         }`}>
                         {m.message}
                       </div>
@@ -1439,18 +1467,18 @@ export default function EditorWorkspace() {
                   <div ref={chatEndRef} />
                 </div>
 
-                <div className="p-4 border-t border-zinc-800">
-                  <div className="flex gap-2 p-2 bg-zinc-950 rounded-xl border border-zinc-800">
+                <div className="p-4 border-t border-[#e2e2e6] bg-[#efeff2]">
+                  <div className="flex gap-2 p-2 bg-[#ffffff] rounded-xl border border-[#d4d4d8] focus-within:border-[#262626] transition-colors">
                     <input
                       value={chatInput}
                       onChange={(e) => setChatInput(e.target.value)}
                       onKeyDown={(e) => e.key === 'Enter' && handleSendMessage()}
                       placeholder="Type a message..."
-                      className="flex-1 bg-transparent text-sm outline-none px-2"
+                      className="flex-1 bg-transparent text-sm text-[#262626] placeholder-[#9a9aa0] outline-none px-2"
                     />
                     <button
                       onClick={handleSendMessage}
-                      className="p-2 bg-blue-600 rounded-lg hover:bg-blue-700 transition-colors">
+                      className="p-2 bg-[#262626] hover:bg-[#3f3f46] text-white rounded-lg transition-colors cursor-pointer shadow-xs">
                       <Send className="w-4 h-4" />
                     </button>
                   </div>
@@ -1462,32 +1490,32 @@ export default function EditorWorkspace() {
       </PanelGroup>
 
       {/* Footer: Terminal / Input Tabs */}
-      <div className="h-56 bg-zinc-950 border-t border-zinc-800 flex flex-col">
+      <div className="h-56 bg-[#f7f7f8] border-t border-[#dfdfe4] flex flex-col">
         {/* Tab Bar */}
-        <div className="flex items-center px-4 bg-zinc-900 border-b border-zinc-800">
+        <div className="flex items-center px-4 bg-[#ececef] border-b border-[#dcdce0]">
           <button
             onClick={() => setActiveTab('input')}
-            className={`px-4 py-2 text-xs font-semibold uppercase tracking-wider border-b-2 transition-colors ${activeTab === 'input'
-                ? 'border-indigo-500 text-indigo-400 bg-zinc-800/50'
-                : 'border-transparent text-zinc-500 hover:text-zinc-300 hover:bg-zinc-800/30'
+            className={`px-4 py-2 text-xs font-semibold uppercase tracking-wider border-b-2 transition-colors cursor-pointer ${activeTab === 'input'
+              ? 'border-[#262626] text-[#262626] bg-[#ffffff]'
+              : 'border-transparent text-[#6e6e73] hover:text-[#262626] hover:bg-[#f4f4f6]'
               }`}
           >
             Input
           </button>
           <button
             onClick={() => setActiveTab('output')}
-            className={`px-4 py-2 text-xs font-semibold uppercase tracking-wider border-b-2 transition-colors ${activeTab === 'output'
-                ? 'border-indigo-500 text-indigo-400 bg-zinc-800/50'
-                : 'border-transparent text-zinc-500 hover:text-zinc-300 hover:bg-zinc-800/30'
+            className={`px-4 py-2 text-xs font-semibold uppercase tracking-wider border-b-2 transition-colors cursor-pointer ${activeTab === 'output'
+              ? 'border-[#262626] text-[#262626] bg-[#ffffff]'
+              : 'border-transparent text-[#6e6e73] hover:text-[#262626] hover:bg-[#f4f4f6]'
               }`}
           >
             Terminal Output
           </button>
 
           <div className="ml-auto flex items-center gap-3">
-            <span className="text-zinc-500 text-[10px] uppercase font-mono">{activeFile?.filename || 'No File'}</span>
-            {output && <span className="text-green-500 text-xs lowercase font-bold">Success</span>}
-            {outputErr && <span className="text-red-500 text-xs lowercase font-bold">Error</span>}
+            <span className="text-[#6e6e73] text-[10px] uppercase font-mono">{activeFile?.filename || 'No File'}</span>
+            {output && <span className="text-[#16a34a] text-xs lowercase font-bold">Success</span>}
+            {outputErr && <span className="text-[#dc2626] text-xs lowercase font-bold">Error</span>}
           </div>
         </div>
 
@@ -1495,17 +1523,17 @@ export default function EditorWorkspace() {
         <div className="flex-1 overflow-hidden relative">
           {activeTab === 'input' && (
             <textarea
-              className="absolute inset-0 w-full h-full bg-zinc-950 text-zinc-300 text-sm p-4 outline-none resize-none font-mono custom-scrollbar"
+              className="absolute inset-0 w-full h-full bg-[#f7f7f8] text-[#262626] placeholder-[#9a9aa0] text-sm p-4 outline-none resize-none font-mono custom-scrollbar"
               placeholder="Enter standard input here..."
               value={stdin}
               onChange={(e) => setStdin(e.target.value)}
             />
           )}
           {activeTab === 'output' && (
-            <div className="absolute inset-0 w-full h-full overflow-y-auto p-4 bg-zinc-950 font-mono text-sm custom-scrollbar">
-              {outputErr && <pre className="text-red-400 whitespace-pre-wrap">{outputErr}</pre>}
-              {output && <pre className="text-green-400 whitespace-pre-wrap">{output}</pre>}
-              {!output && !outputErr && <p className="text-zinc-600 italic">Ready to run code...</p>}
+            <div className="absolute inset-0 w-full h-full overflow-y-auto p-4 bg-[#f7f7f8] font-mono text-sm custom-scrollbar">
+              {outputErr && <pre className="text-[#dc2626] whitespace-pre-wrap">{outputErr}</pre>}
+              {output && <pre className="text-[#262626] whitespace-pre-wrap">{output}</pre>}
+              {!output && !outputErr && <p className="text-[#9a9aa0] italic">Ready to run code...</p>}
             </div>
           )}
         </div>
@@ -1513,22 +1541,22 @@ export default function EditorWorkspace() {
 
       {/* Modal: New File */}
       {showNewFileModal && (
-        <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center z-[9999] p-4">
-          <div className="w-full max-w-md bg-zinc-900 border border-zinc-700 rounded-2xl shadow-2xl overflow-hidden animate-in fade-in zoom-in-95 duration-150">
-            <div className="p-6 border-b border-zinc-800">
-              <h2 className="text-lg font-bold text-white flex items-center gap-2">
-                <FileCode className="w-5 h-5 text-indigo-400" />
+        <div className="fixed inset-0 bg-[#262626]/35 backdrop-blur-sm flex items-center justify-center z-[9999] p-4">
+          <div className="w-full max-w-md bg-[#ffffff] border border-[#e2e2e6] rounded-2xl shadow-[0_24px_60px_rgba(0,0,0,0.16)] overflow-hidden animate-in fade-in zoom-in-95 duration-150">
+            <div className="p-6 border-b border-[#e2e2e6] bg-[#f7f7f8]">
+              <h2 className="text-lg font-bold text-[#262626] flex items-center gap-2">
+                <FileCode className="w-5 h-5 text-[#262626]" />
                 Create New File
               </h2>
-              <p className="text-zinc-400 mt-1 text-xs">
-                Add a new file to collaborate on in room <span className="font-mono text-indigo-300 font-semibold">{roomId}</span>.
+              <p className="text-[#525252] mt-1 text-xs">
+                Add a new file to collaborate on in room <span className="font-mono text-[#262626] font-semibold">{roomId}</span>.
               </p>
             </div>
 
             <form onSubmit={handleCreateFile} className="p-6 space-y-4">
               <div>
-                <label className="block text-xs font-semibold text-zinc-300 uppercase tracking-wider mb-2">
-                  Filename <span className="text-zinc-500 font-normal normal-case">(with extension)</span>
+                <label className="block text-xs font-semibold text-[#525252] uppercase tracking-wider mb-2">
+                  Filename <span className="text-[#737373] font-normal normal-case">(with extension)</span>
                 </label>
                 <input
                   type="text"
@@ -1540,33 +1568,33 @@ export default function EditorWorkspace() {
                   placeholder="e.g. script.js, index.py, main.cpp, Main.java"
                   autoFocus
                   required
-                  className="w-full bg-zinc-950 border border-zinc-800 rounded-xl px-3.5 py-2.5 text-sm text-white focus:border-indigo-500 focus:outline-none transition font-mono"
+                  className="w-full bg-[#fafafa] border border-[#d4d4d8] rounded-xl px-3.5 py-2.5 text-sm text-[#262626] focus:border-[#262626] focus:bg-[#ffffff] focus:ring-1 focus:ring-[#262626] focus:outline-none transition font-mono placeholder-[#9a9aa0]"
                 />
 
                 {/* Auto-detected language indicator */}
                 <div className="mt-2 text-xs flex items-center gap-1.5">
                   {newFileName.trim().includes('.') && newFileName.trim().split('.').pop() ? (
                     detectLangFromFilename(newFileName.trim()) ? (
-                      <span className="text-emerald-400 font-medium flex items-center gap-1.5 bg-emerald-500/10 border border-emerald-500/20 px-2 py-1 rounded-md">
-                        <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                      <span className="text-[#16a34a] font-medium flex items-center gap-1.5 bg-[#ecfdf5] border border-[#a7f3d0] px-2 py-1 rounded-md">
+                        <span className="w-1.5 h-1.5 rounded-full bg-[#16a34a] animate-pulse" />
                         Auto-detected: <strong className="uppercase font-mono">{detectLangFromFilename(newFileName.trim())}</strong>
                       </span>
                     ) : (
-                      <span className="text-red-400 font-medium flex items-center gap-1.5 bg-red-500/10 border border-red-500/20 px-2 py-1 rounded-md">
-                        <span className="w-1.5 h-1.5 rounded-full bg-red-400" />
+                      <span className="text-[#dc2626] font-medium flex items-center gap-1.5 bg-[#fef2f2] border border-[#fecaca] px-2 py-1 rounded-md">
+                        <span className="w-1.5 h-1.5 rounded-full bg-[#ef4444]" />
                         Unsupported Extension
                       </span>
                     )
                   ) : (
-                    <span className="text-zinc-500">
-                      Must include extension (e.g. <span className="font-mono text-zinc-400">.js, .py, .c, .cpp, .java</span>)
+                    <span className="text-[#737373]">
+                      Must include extension (e.g. <span className="font-mono text-[#525252]">.js, .py, .c, .cpp, .java</span>)
                     </span>
                   )}
                 </div>
               </div>
 
               {fileCreateError && (
-                <div className="p-3 rounded-lg bg-red-500/10 border border-red-500/30 text-red-400 text-xs font-medium">
+                <div className="p-3 rounded-lg bg-[#fef2f2] border border-[#fecaca] text-[#dc2626] text-xs font-medium">
                   {fileCreateError}
                 </div>
               )}
@@ -1576,14 +1604,14 @@ export default function EditorWorkspace() {
                   type="button"
                   onClick={() => setShowNewFileModal(false)}
                   disabled={creatingFile}
-                  className="px-4 py-2 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-sm text-zinc-300 font-medium transition cursor-pointer"
+                  className="px-4 py-2 rounded-xl bg-[#f4f4f6] hover:bg-[#e7e7ec] text-sm text-[#262626] border border-[#d4d4d8] font-medium transition cursor-pointer"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
                   disabled={creatingFile || !newFileName.trim()}
-                  className="px-5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-sm text-white font-medium transition shadow-lg shadow-indigo-600/30 disabled:opacity-50 cursor-pointer"
+                  className="px-5 py-2 rounded-xl bg-[#262626] hover:bg-[#3f3f46] text-sm text-white font-medium transition shadow-xs disabled:opacity-50 cursor-pointer"
                 >
                   {creatingFile ? 'Creating...' : 'Create File'}
                 </button>
@@ -1595,18 +1623,18 @@ export default function EditorWorkspace() {
 
       {/* Modal: Rename File */}
       {showRenameFileModal && fileToRename && (
-        <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center z-[9999] p-4">
-          <div className="w-full max-w-md bg-zinc-900 border border-zinc-700 rounded-2xl shadow-2xl overflow-hidden">
-            <div className="p-5 border-b border-zinc-800 flex items-center justify-between">
-              <h2 className="text-lg font-bold text-white flex items-center gap-2">
-                <Edit2 className="w-5 h-5 text-blue-400" />
+        <div className="fixed inset-0 bg-[#262626]/35 backdrop-blur-sm flex items-center justify-center z-[9999] p-4">
+          <div className="w-full max-w-md bg-[#ffffff] border border-[#e2e2e6] rounded-2xl shadow-[0_24px_60px_rgba(0,0,0,0.16)] overflow-hidden">
+            <div className="p-5 border-b border-[#e2e2e6] bg-[#f7f7f8] flex items-center justify-between">
+              <h2 className="text-lg font-bold text-[#262626] flex items-center gap-2">
+                <Edit2 className="w-5 h-5 text-[#262626]" />
                 Rename File
               </h2>
             </div>
 
             <form onSubmit={handleRenameFile} className="p-5 space-y-4">
               <div>
-                <label className="block text-xs font-semibold text-zinc-400 uppercase tracking-widest mb-2">
+                <label className="block text-xs font-semibold text-[#525252] uppercase tracking-widest mb-2">
                   New Filename
                 </label>
                 <input
@@ -1619,24 +1647,24 @@ export default function EditorWorkspace() {
                   placeholder="e.g. script.js, index.py, main.cpp, Main.java"
                   autoFocus
                   required
-                  className="w-full bg-zinc-950 border border-zinc-800 rounded-xl px-3.5 py-2.5 text-sm text-white focus:border-blue-500 focus:outline-none transition font-mono"
+                  className="w-full bg-[#fafafa] border border-[#d4d4d8] rounded-xl px-3.5 py-2.5 text-sm text-[#262626] focus:border-[#262626] focus:bg-[#ffffff] focus:ring-1 focus:ring-[#262626] focus:outline-none transition font-mono placeholder-[#9a9aa0]"
                 />
 
                 <div className="mt-2 text-xs flex items-center gap-1.5">
                   {renameFileName.trim().includes('.') && renameFileName.trim().split('.').pop() ? (
-                    <span className="text-blue-400 font-medium flex items-center gap-1.5 bg-blue-500/10 border border-blue-500/20 px-2 py-1 rounded-md">
+                    <span className="text-[#16a34a] font-medium flex items-center gap-1.5 bg-[#ecfdf5] border border-[#a7f3d0] px-2 py-1 rounded-md">
                       Auto-detected: <strong className="uppercase font-mono">{detectLangFromFilename(renameFileName.trim())}</strong>
                     </span>
                   ) : (
-                    <span className="text-zinc-500">
-                      Must include extension (e.g. <span className="font-mono text-zinc-400">.js, .py, .c, .cpp, .java</span>)
+                    <span className="text-[#737373]">
+                      Must include extension (e.g. <span className="font-mono text-[#525252]">.js, .py, .c, .cpp, .java</span>)
                     </span>
                   )}
                 </div>
               </div>
 
               {fileRenameError && (
-                <div className="p-3 rounded-lg bg-red-500/10 border border-red-500/30 text-red-400 text-xs font-medium">
+                <div className="p-3 rounded-lg bg-[#fef2f2] border border-[#fecaca] text-[#dc2626] text-xs font-medium">
                   {fileRenameError}
                 </div>
               )}
@@ -1646,14 +1674,14 @@ export default function EditorWorkspace() {
                   type="button"
                   onClick={() => setShowRenameFileModal(false)}
                   disabled={renamingFile}
-                  className="px-4 py-2 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-sm text-zinc-300 font-medium transition cursor-pointer"
+                  className="px-4 py-2 rounded-xl bg-[#f4f4f6] hover:bg-[#e7e7ec] text-sm text-[#262626] border border-[#d4d4d8] font-medium transition cursor-pointer"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
                   disabled={renamingFile || !renameFileName.trim()}
-                  className="px-5 py-2 rounded-xl bg-blue-600 hover:bg-blue-500 text-sm text-white font-medium transition shadow-lg shadow-blue-600/30 disabled:opacity-50 cursor-pointer"
+                  className="px-5 py-2 rounded-xl bg-[#262626] hover:bg-[#3f3f46] text-sm text-white font-medium transition shadow-xs disabled:opacity-50 cursor-pointer"
                 >
                   {renamingFile ? 'Renaming...' : 'Rename File'}
                 </button>
@@ -1665,30 +1693,30 @@ export default function EditorWorkspace() {
 
       {/* Modal: Confirm Delete File */}
       {fileToDelete && (
-        <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center z-[9999] p-4">
-          <div className="w-full max-w-md bg-zinc-900 border border-zinc-700 rounded-2xl shadow-2xl overflow-hidden">
-            <div className="p-6 border-b border-zinc-800">
-              <h2 className="text-lg font-bold text-white flex items-center gap-2">
-                <Trash2 className="w-5 h-5 text-red-400" />
+        <div className="fixed inset-0 bg-[#262626]/35 backdrop-blur-sm flex items-center justify-center z-[9999] p-4">
+          <div className="w-full max-w-md bg-[#ffffff] border border-[#e2e2e6] rounded-2xl shadow-[0_24px_60px_rgba(0,0,0,0.16)] overflow-hidden">
+            <div className="p-6 border-b border-[#e2e2e6]">
+              <h2 className="text-lg font-bold text-[#262626] flex items-center gap-2">
+                <Trash2 className="w-5 h-5 text-[#dc2626]" />
                 Delete File
               </h2>
-              <p className="text-zinc-400 mt-2 text-sm">
-                Are you sure you want to delete <strong className="text-white font-mono">{fileToDelete.filename}</strong>? This action cannot be undone.
+              <p className="text-[#525252] mt-2 text-sm">
+                Are you sure you want to delete <strong className="text-[#262626] font-mono">{fileToDelete.filename}</strong>? This action cannot be undone.
               </p>
             </div>
 
-            <div className="flex justify-end gap-3 p-4 bg-zinc-900/80">
+            <div className="flex justify-end gap-3 p-4 bg-[#f7f7f8]">
               <button
                 type="button"
                 onClick={() => setFileToDelete(null)}
-                className="px-4 py-2 rounded-xl bg-zinc-800 hover:bg-zinc-700 text-sm text-zinc-300 font-medium transition cursor-pointer"
+                className="px-4 py-2 rounded-xl bg-[#ffffff] hover:bg-[#f4f4f6] text-sm text-[#262626] border border-[#d4d4d8] font-medium transition cursor-pointer"
               >
                 Cancel
               </button>
               <button
                 type="button"
                 onClick={handleDeleteFile}
-                className="px-4 py-2 rounded-xl bg-red-600 hover:bg-red-500 text-sm text-white font-medium transition shadow-lg shadow-red-600/30 cursor-pointer"
+                className="px-4 py-2 rounded-xl bg-[#dc2626] hover:bg-[#b91c1c] text-sm text-white font-medium transition shadow-xs cursor-pointer"
               >
                 Delete
               </button>
@@ -1699,18 +1727,18 @@ export default function EditorWorkspace() {
 
       {/* Confirmation Modal for Removing Collaborator */}
       {showRemoveModal && selectedCollaborator && (
-        <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center z-[9999] p-4">
-          <div className="w-full max-w-md bg-zinc-900 border border-zinc-700 rounded-xl shadow-2xl overflow-hidden">
-            <div className="p-6 border-b border-zinc-800">
-              <h2 className="text-xl font-semibold text-white">
+        <div className="fixed inset-0 bg-[#262626]/35 backdrop-blur-sm flex items-center justify-center z-[9999] p-4">
+          <div className="w-full max-w-md bg-[#ffffff] border border-[#e2e2e6] rounded-xl shadow-[0_24px_60px_rgba(0,0,0,0.16)] overflow-hidden">
+            <div className="p-6 border-b border-[#e2e2e6]">
+              <h2 className="text-xl font-semibold text-[#262626]">
                 Remove Collaborator
               </h2>
-              <p className="text-zinc-400 mt-2 text-sm">
-                Are you sure you want to remove <strong className="text-white">{selectedCollaborator?.name}</strong> from this room? They will lose access immediately.
+              <p className="text-[#525252] mt-2 text-sm">
+                Are you sure you want to remove <strong className="text-[#262626]">{selectedCollaborator?.name}</strong> from this room? They will lose access immediately.
               </p>
             </div>
 
-            <div className="flex justify-end gap-3 p-4 bg-zinc-900/80">
+            <div className="flex justify-end gap-3 p-4 bg-[#f7f7f8]">
               <button
                 type="button"
                 onClick={() => {
@@ -1718,7 +1746,7 @@ export default function EditorWorkspace() {
                   setSelectedCollaborator(null);
                 }}
                 disabled={actionLoading}
-                className="px-4 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-sm text-zinc-300 font-medium transition cursor-pointer"
+                className="px-4 py-2 rounded-lg bg-[#ffffff] hover:bg-[#f4f4f6] text-sm text-[#262626] border border-[#d4d4d8] font-medium transition cursor-pointer"
               >
                 Cancel
               </button>
@@ -1726,7 +1754,7 @@ export default function EditorWorkspace() {
                 type="button"
                 onClick={handleRemoveCollaborator}
                 disabled={actionLoading}
-                className="px-4 py-2 rounded-lg bg-red-600 hover:bg-red-700 text-sm text-white font-medium transition disabled:opacity-50 cursor-pointer"
+                className="px-4 py-2 rounded-lg bg-[#dc2626] hover:bg-[#b91c1c] text-sm text-white font-medium transition disabled:opacity-50 cursor-pointer shadow-xs"
               >
                 {actionLoading ? 'Removing...' : 'Remove'}
               </button>

@@ -36,8 +36,7 @@ function corsOrigin(origin, callback) {
 
   if (
     allowedOrigins.length === 0 ||
-    allowedOrigins.includes(origin.replace(/\/$/, '')) ||
-    /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)
+    allowedOrigins.includes(origin.replace(/\/$/, ''))
   ) {
     return callback(null, true);
   }
@@ -55,7 +54,7 @@ app.use(
   }),
 );
 
-app.use(express.json({ limit: process.env.JSON_LIMIT || '4mb' }));
+app.use(express.json({ limit: process.env.JSON_LIMIT }));
 
 app.use((req, res, next) => {
   // If Clerk is configured, let clerkMiddleware handle token validation cleanly
@@ -191,7 +190,7 @@ io.on('connection', (socket) => {
   });
 });
 
-const PORT = process.env.PORT || 5001;
+const PORT = process.env.PORT;
 
 server.listen(PORT, () => {
   console.log(`API server running on port ${PORT}`);
