@@ -3,11 +3,11 @@ function cn(...parts) {
 }
 
 const variantClasses = {
-  default: 'bg-blue-600 text-white hover:bg-blue-500 shadow-sm',
-  primary: 'bg-blue-600 text-white hover:bg-blue-500 shadow-sm',
-  secondary: 'bg-zinc-700 text-white hover:bg-zinc-600',
-  ghost: 'bg-transparent text-zinc-200 hover:bg-white/10',
-  outline: 'border border-zinc-600 bg-transparent text-white hover:bg-zinc-800',
+  default: 'bg-[#262626] text-white hover:bg-[#3f3f46] shadow-xs',
+  primary: 'bg-[#262626] text-white hover:bg-[#3f3f46] shadow-xs',
+  secondary: 'bg-[#f4f4f6] text-[#262626] hover:bg-[#e7e7ec] border border-[#d4d4d8] shadow-xs',
+  ghost: 'bg-transparent text-[#525252] hover:bg-[#ebebef] hover:text-[#262626]',
+  outline: 'border border-[#d4d4d8] bg-[#ffffff] text-[#262626] hover:border-[#71717a] hover:bg-[#f4f4f6] shadow-xs',
 };
 
 const sizeClasses = {
@@ -30,7 +30,7 @@ export function Button({
       type={type}
       disabled={disabled}
       className={cn(
-        'inline-flex items-center justify-center gap-2 font-medium transition focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-500 disabled:pointer-events-none disabled:opacity-50',
+        'inline-flex items-center justify-center gap-2 font-medium transition focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#262626] disabled:pointer-events-none disabled:opacity-50',
         variantClasses[variant] || variantClasses.default,
         sizeClasses[size] || sizeClasses.default,
         className,

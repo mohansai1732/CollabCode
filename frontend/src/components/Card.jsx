@@ -12,11 +12,11 @@ export function Card({
   return (
     <div
       className={cn(
-        'rounded-xl border border-zinc-800 bg-zinc-900/90 text-white shadow-lg',
-        
-        glass && 'backdrop-blur-xl bg-white/5',
+        'rounded-xl border border-[#e2e2e6] bg-[#ffffff] text-[#262626] shadow-xs',
 
-        hover && 'hover:bg-zinc-800/80 transition-all duration-300',
+        glass && 'backdrop-blur-xl bg-[#ffffff]/95 border-[#e2e2e6]',
+
+        hover && 'hover:bg-[#ffffff] hover:border-[#b4b4bc] hover:shadow-[0_10px_28px_rgba(0,0,0,0.06)] transition-all duration-300',
 
         className
       )}
@@ -29,7 +29,7 @@ export function Card({
 
 export function CardHeader({ className, children, ...props }) {
   return (
-    <div className={cn('border-b border-zinc-800 px-6 pb-4 pt-6', className)} {...props}>
+    <div className={cn('border-b border-[#e2e2e6] px-6 pb-4 pt-6', className)} {...props}>
       {children}
     </div>
   );
@@ -37,7 +37,7 @@ export function CardHeader({ className, children, ...props }) {
 
 export function CardTitle({ className, children, ...props }) {
   return (
-    <h2 className={cn('text-lg font-semibold leading-none', className)} {...props}>
+    <h2 className={cn('text-lg font-semibold leading-none text-[#262626]', className)} {...props}>
       {children}
     </h2>
   );
@@ -45,7 +45,7 @@ export function CardTitle({ className, children, ...props }) {
 
 export function CardDescription({ className, children, ...props }) {
   return (
-    <p className={cn('mt-2 text-sm text-zinc-400', className)} {...props}>
+    <p className={cn('mt-2 text-sm text-[#525252]', className)} {...props}>
       {children}
     </p>
   );

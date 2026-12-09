@@ -5,16 +5,16 @@ const SOCKET_URL = (import.meta.env.VITE_SOCKET_URL || (typeof window !== 'undef
 
 // This is the normal application Socket.IO connection. It intentionally does not
 // carry Yjs updates; document sync remains exclusively in useYjsRoom.
-export function useChatSocket(roomId, displayName, userId, { onMemberUpdated, onMemberRemoved, onRoomRemoved, onCodeOutput } = {}) {
+export function useChatSocket(roomId, displayName, userId, { onMemberUpdated, onMemberRemoved, onRoomRemoved, onCodeOutput, onRequestUpdated } = {}) {
   const [connected, setConnected] = useState(false);
   const [peerCount, setPeerCount] = useState(1);
   const [messages, setMessages] = useState([]);
   const socketRef = useRef(null);
-  const callbacksRef = useRef({ onMemberUpdated, onMemberRemoved, onRoomRemoved, onCodeOutput });
+  const callbacksRef = useRef({ onMemberUpdated, onMemberRemoved, onRoomRemoved, onCodeOutput, onRequestUpdated });
 
   useEffect(() => {
-    callbacksRef.current = { onMemberUpdated, onMemberRemoved, onRoomRemoved, onCodeOutput };
-  }, [onMemberUpdated, onMemberRemoved, onRoomRemoved, onCodeOutput]);
+    callbacksRef.current = { onMemberUpdated, onMemberRemoved, onRoomRemoved, onCodeOutput, onRequestUpdated };
+  }, [onMemberUpdated, onMemberRemoved, onRoomRemoved, onCodeOutput, onRequestUpdated]);
 
   useEffect(() => {
     if (!roomId || !userId) return;
@@ -34,6 +34,7 @@ export function useChatSocket(roomId, displayName, userId, { onMemberUpdated, on
     const onMemberRem = data => callbacksRef.current.onMemberRemoved?.(data);
     const onRoomRem = data => callbacksRef.current.onRoomRemoved?.(data);
     const onCodeOut = data => callbacksRef.current.onCodeOutput?.(data);
+    const onReqUpd = data => callbacksRef.current.onRequestUpdated?.(data);
 
     socket.on('connect', onConnect);
     socket.on('reconnect', onConnect);
@@ -42,7 +43,11 @@ export function useChatSocket(roomId, displayName, userId, { onMemberUpdated, on
     socket.on('room:member-updated', onMemberUpd);
     socket.on('room:member-removed', onMemberRem);
     socket.on('room:removed', onRoomRem);
+    socket.on('room:deleted', onRoomRem);
     socket.on('code:output', onCodeOut);
+    socket.on('room:request-created', onReqUpd);
+    socket.on('room:request-cancelled', onReqUpd);
+    socket.on('room:member-joined', onReqUpd);
 
     if (socket.connected) {
       onConnect();
@@ -56,7 +61,11 @@ export function useChatSocket(roomId, displayName, userId, { onMemberUpdated, on
       socket.off('room:member-updated', onMemberUpd);
       socket.off('room:member-removed', onMemberRem);
       socket.off('room:removed', onRoomRem);
+      socket.off('room:deleted', onRoomRem);
       socket.off('code:output', onCodeOut);
+      socket.off('room:request-created', onReqUpd);
+      socket.off('room:request-cancelled', onReqUpd);
+      socket.off('room:member-joined', onReqUpd);
       socket.disconnect();
       socketRef.current = null;
     };
