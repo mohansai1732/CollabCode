@@ -1,14 +1,101 @@
 import fs from 'fs/promises';
+import fsSync from 'fs';
 import path from 'path';
 import os from 'os';
+import { createRequire } from 'module';
 import { spawn, execSync } from 'child_process';
 import { v4 as uuidv4 } from 'uuid';
+import * as esbuild from 'esbuild';
 
 const MAX_OUTPUT_BYTES = 64 * 1024; // 64 KB max output
 const DEFAULT_TIMEOUT_MS = 5000;    // 5 seconds max execution
-const IS_WINDOWS = process.platform === 'win32';
+export const IS_WINDOWS = process.platform === 'win32';
+export const SANDBOX_NODE_MODULES = path.resolve(import.meta.dirname, '..', 'node_modules');
+const sandboxRequire = createRequire(path.join(SANDBOX_NODE_MODULES, '_anchor.js'));
 
-let hasSandboxUser = false;
+const ALLOWED_REACT_BARE_PACKAGES = new Set([
+  'react',
+  'react/jsx-runtime',
+  'react/jsx-dev-runtime',
+  'react-dom',
+  'react-dom/client',
+  'react-dom/server',
+  'scheduler',
+]);
+
+export function normalizeWorkspacePath(rawPath) {
+  if (typeof rawPath !== 'string') return null;
+  const normalized = rawPath.trim().replace(/\\/g, '/').replace(/^\.\//, '');
+  if (!normalized || normalized.startsWith('/') || normalized.includes('\0') || normalized.includes(':')) {
+    return null;
+  }
+  const parts = normalized.split('/');
+  if (parts.some((seg) => !seg || seg === '.' || seg === '..' || seg === 'node_modules')) {
+    return null;
+  }
+  return parts.join('/');
+}
+
+function buildReactPreviewHtml(bundleJs, bundleCss) {
+  const safeJs = (bundleJs || '').replace(/<\/script/gi, '<\\/script');
+  const safeCss = (bundleCss || '').replace(/<\/style/gi, '<\\/style');
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    html, body, #root { margin: 0; padding: 0; min-height: 100%; font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: #18181b; background: #ffffff; }
+    body { padding: 12px; }
+    #collabcode-runtime-error { display: none; margin: 12px 0; padding: 12px; border-radius: 8px; border: 1px solid #fecaca; background: #fef2f2; color: #dc2626; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; white-space: pre-wrap; }
+  </style>
+  ${safeCss ? `<style>${safeCss}</style>` : ''}
+</head>
+<body>
+  <div id="root"></div>
+  <pre id="collabcode-runtime-error"></pre>
+  <script>
+    (function () {
+      var sendLog = function (level, args) {
+        try {
+          var text = Array.prototype.slice.call(args).map(function (item) {
+            if (typeof item === 'string') return item;
+            try { return JSON.stringify(item, null, 2); } catch (e) { return String(item); }
+          }).join(' ');
+          window.parent.postMessage({ source: 'collabcode-preview', level: level, text: text }, '*');
+        } catch (e) {}
+      };
+      ['log', 'info', 'warn', 'error'].forEach(function (level) {
+        var orig = console[level];
+        console[level] = function () {
+          sendLog(level, arguments);
+          if (orig) return orig.apply(console, arguments);
+        };
+      });
+      var showError = function (msg) {
+        var el = document.getElementById('collabcode-runtime-error');
+        if (el) {
+          el.style.display = 'block';
+          el.textContent = msg;
+        }
+        sendLog('error', [msg]);
+      };
+      window.addEventListener('error', function (ev) {
+        showError(ev.error && ev.error.stack ? ev.error.stack : (ev.message || 'Runtime error'));
+      });
+      window.addEventListener('unhandledrejection', function (ev) {
+        var reason = ev.reason;
+        showError(reason && reason.stack ? reason.stack : String(reason || 'Unhandled promise rejection'));
+      });
+    })();
+  </script>
+  <script>${safeJs}</script>
+</body>
+</html>`;
+}
+
+export let hasSandboxUser = false;
 
 // Determine sandbox execution environment at startup
 try {
@@ -23,7 +110,7 @@ try {
  * Safely terminates a process and all its child/grandchild processes
  * scoped ONLY to the given child's process tree.
  */
-function terminateProcessTree(child, pid) {
+export function terminateProcessTree(child, pid) {
   if (!pid) return;
 
   if (IS_WINDOWS) {
@@ -207,7 +294,7 @@ function runProcess({ command, args, cwd, stdin = '', timeoutMs = DEFAULT_TIMEOU
 /**
  * Main execution handler for supported languages
  */
-export async function executeCode({ language, code, stdin = '', timeoutMs = DEFAULT_TIMEOUT_MS }) {
+export async function executeCode({ language, code, entryFile, files, stdin = '', timeoutMs = DEFAULT_TIMEOUT_MS }) {
   const runId = uuidv4();
   const runsParentDir = path.join(os.tmpdir(), 'collabcode_runs');
   const runDir = path.join(runsParentDir, runId);
@@ -363,14 +450,73 @@ export async function executeCode({ language, code, stdin = '', timeoutMs = DEFA
 
       case 'javascript':
       case 'js':
-      case 'node': {
-        const sourcePath = path.join(runDir, 'main.js');
-        await fs.writeFile(sourcePath, code, 'utf8');
+      case 'node':
+      case 'ts':
+      case 'typescript': {
+        const realRunDir = await fs.realpath(runDir);
+        const defaultName = (lang === 'ts' || lang === 'typescript') ? 'main.ts' : 'main.js';
+        const safeEntry = normalizeWorkspacePath(entryFile) || defaultName;
+        const rawEntries = new Map();
+
+        if (files && typeof files === 'object' && !Array.isArray(files)) {
+          for (const [rawPath, fileContent] of Object.entries(files)) {
+            if (typeof fileContent !== 'string') continue;
+            const rel = normalizeWorkspacePath(rawPath);
+            if (rel) rawEntries.set(rel, fileContent);
+          }
+        }
+        rawEntries.set(safeEntry, code);
+
+        const compileStart = Date.now();
+        try {
+          for (const [relPath, fileContent] of rawEntries.entries()) {
+            const absPath = path.join(realRunDir, relPath);
+            await fs.mkdir(path.dirname(absPath), { recursive: true });
+            const ext = path.extname(relPath).toLowerCase();
+            if (ext === '.js' || ext === '.mjs' || ext === '.ts') {
+              const transformed = await esbuild.transform(fileContent, {
+                loader: ext === '.ts' ? 'ts' : 'js',
+                format: 'cjs',
+                target: 'node20',
+                sourcefile: relPath,
+              });
+              await fs.writeFile(absPath, transformed.code, 'utf8');
+            } else {
+              await fs.writeFile(absPath, fileContent, 'utf8');
+            }
+          }
+        } catch (compileErr) {
+          const msg = Array.isArray(compileErr?.errors) && compileErr.errors.length > 0
+            ? compileErr.errors.map((e) => {
+                const loc = e.location ? `${e.location.file}:${e.location.line}:${e.location.column}: ` : '';
+                return `${loc}${e.text}`;
+              }).join('\n')
+            : (compileErr?.message || 'Compilation failed');
+          return {
+            stdout: '',
+            stderr: '',
+            compileError: msg,
+            exitCode: 1,
+            executionTimeMs: Date.now() - compileStart,
+          };
+        }
+
+        const runnerPath = path.join(realRunDir, '_collabcode_node_runner.cjs');
+        const entryTarget = path.join(realRunDir, safeEntry);
+        await fs.writeFile(
+          runnerPath,
+          [
+            `process.env.NODE_PATH = ${JSON.stringify(SANDBOX_NODE_MODULES)};`,
+            `require('module').Module._initPaths();`,
+            `require(${JSON.stringify(entryTarget)});`,
+          ].join('\n'),
+          'utf8'
+        );
 
         const exec = await runProcess({
           command: 'node',
-          args: ['main.js'],
-          cwd: runDir,
+          args: [runnerPath],
+          cwd: realRunDir,
           stdin,
           timeoutMs,
           runAsSandboxUser: true
@@ -379,10 +525,184 @@ export async function executeCode({ language, code, stdin = '', timeoutMs = DEFA
         return exec;
       }
 
+      case 'react':
+      case 'jsx':
+      case 'tsx': {
+        const isTsx = lang === 'tsx';
+        const compileStart = Date.now();
+        const realRunDir = await fs.realpath(runDir);
+        const writtenPaths = new Set();
+
+        if (files && typeof files === 'object' && !Array.isArray(files)) {
+          for (const [rawPath, fileContent] of Object.entries(files)) {
+            if (typeof fileContent !== 'string') continue;
+            const relPath = normalizeWorkspacePath(rawPath);
+            if (!relPath) continue;
+            const absPath = path.join(realRunDir, relPath);
+            await fs.mkdir(path.dirname(absPath), { recursive: true });
+            await fs.writeFile(absPath, fileContent, 'utf8');
+            writtenPaths.add(relPath);
+          }
+        }
+
+        const safeEntryName = normalizeWorkspacePath(entryFile) || (isTsx ? 'App.tsx' : 'App.jsx');
+        const entryAbsPath = path.join(realRunDir, safeEntryName);
+        await fs.mkdir(path.dirname(entryAbsPath), { recursive: true });
+        await fs.writeFile(entryAbsPath, code, 'utf8');
+        writtenPaths.add(safeEntryName);
+
+        const userCallsCreateRoot = /\bcreateRoot\s*\(|\bReactDOM\s*\.\s*render\s*\(/.test(code);
+        const previewEntryPath = path.join(realRunDir, '_collabcode_preview_entry.jsx');
+        const importSpecifier = './' + safeEntryName;
+
+        const previewEntryCode = userCallsCreateRoot
+          ? `import ${JSON.stringify(importSpecifier)};\n`
+          : [
+              `import * as Entry from ${JSON.stringify(importSpecifier)};`,
+              `import React from 'react';`,
+              `import { createRoot } from 'react-dom/client';`,
+              `class PreviewErrorBoundary extends React.Component {`,
+              `  constructor(props) { super(props); this.state = { error: null }; }`,
+              `  static getDerivedStateFromError(error) { return { error }; }`,
+              `  render() {`,
+              `    if (this.state.error) {`,
+              `      return React.createElement('pre', { style: { color: '#dc2626', background: '#fef2f2', padding: '12px', borderRadius: '8px', border: '1px solid #fecaca', whiteSpace: 'pre-wrap' } }, this.state.error.stack || this.state.error.message || String(this.state.error));`,
+              `    }`,
+              `    return this.props.children;`,
+              `  }`,
+              `}`,
+              `const RootComp = Entry['default'] !== undefined ? Entry['default'] : Entry['App'];`,
+              `const mountEl = typeof document !== 'undefined' ? document.getElementById('root') : null;`,
+              `if (mountEl) {`,
+              `  if (React.isValidElement(RootComp)) {`,
+              `    createRoot(mountEl).render(React.createElement(PreviewErrorBoundary, null, RootComp));`,
+              `  } else if (typeof RootComp === 'function') {`,
+              `    createRoot(mountEl).render(React.createElement(PreviewErrorBoundary, null, React.createElement(RootComp)));`,
+              `  }`,
+              `}`,
+            ].join('\n');
+
+        await fs.writeFile(previewEntryPath, previewEntryCode, 'utf8');
+
+        const realSandboxModules = fsSync.existsSync(SANDBOX_NODE_MODULES)
+          ? fsSync.realpathSync(SANDBOX_NODE_MODULES)
+          : SANDBOX_NODE_MODULES;
+
+        const resolveExts = ['', '.jsx', '.tsx', '.js', '.ts', '.css', '.json', '/index.jsx', '/index.tsx', '/index.js', '/index.ts'];
+        const sandboxResolverPlugin = {
+          name: 'collabcode-sandbox-resolver',
+          setup(build) {
+            build.onResolve({ filter: /.*/ }, (args) => {
+              if (args.kind === 'entry-point') {
+                return { path: previewEntryPath };
+              }
+              const resolveDir = args.resolveDir || realRunDir;
+              if (
+                resolveDir === realSandboxModules ||
+                resolveDir.startsWith(realSandboxModules + path.sep)
+              ) {
+                // Allow internal relative & dependency imports inside react/react-dom/scheduler
+                return null;
+              }
+              if (args.path.startsWith('./') || args.path.startsWith('../')) {
+                const candidateBase = path.resolve(resolveDir, args.path);
+                if (candidateBase !== realRunDir && !candidateBase.startsWith(realRunDir + path.sep)) {
+                  return { errors: [{ text: `Import path escapes workspace: "${args.path}"` }] };
+                }
+                for (const ext of resolveExts) {
+                  const candidate = candidateBase + ext;
+                  if (candidate !== realRunDir && !candidate.startsWith(realRunDir + path.sep)) continue;
+                  try {
+                    if (fsSync.statSync(candidate).isFile()) {
+                      return { path: candidate };
+                    }
+                  } catch {
+                    // try next extension
+                  }
+                }
+                return { errors: [{ text: `Cannot find module "${args.path}" in room files.` }] };
+              }
+              if (path.isAbsolute(args.path)) {
+                return { errors: [{ text: `Absolute imports are not supported: "${args.path}"` }] };
+              }
+              if (ALLOWED_REACT_BARE_PACKAGES.has(args.path)) {
+                try {
+                  return { path: sandboxRequire.resolve(args.path) };
+                } catch (resErr) {
+                  return { errors: [{ text: `Failed to resolve "${args.path}": ${resErr.message}` }] };
+                }
+              }
+              return { errors: [{ text: `Package "${args.path}" is not installed in the React sandbox.` }] };
+            });
+          },
+        };
+
+        let bundleResult;
+        try {
+          bundleResult = await esbuild.build({
+            logLevel: 'silent',
+            entryPoints: [previewEntryPath],
+            bundle: true,
+            write: false,
+            minify: true,
+            format: 'iife',
+            platform: 'browser',
+            jsx: 'automatic',
+            jsxImportSource: 'react',
+            outdir: realRunDir,
+            define: {
+              'process.env.NODE_ENV': '"production"',
+            },
+            loader: {
+              '.js': 'jsx',
+              '.jsx': 'jsx',
+              '.ts': 'ts',
+              '.tsx': 'tsx',
+              '.css': 'css',
+              '.json': 'json',
+            },
+            plugins: [sandboxResolverPlugin],
+          });
+        } catch (compileErr) {
+          const msg = Array.isArray(compileErr?.errors) && compileErr.errors.length > 0
+            ? compileErr.errors.map((e) => {
+              const fileLabel = e.location?.file ? path.relative(realRunDir, e.location.file).replace(/\\/g, '/') : '';
+              const loc = e.location ? `${fileLabel}:${e.location.line}:${e.location.column}: ` : '';
+              return `${loc}${e.text}`;
+            }).join('\n')
+            : (compileErr?.message || 'React compilation failed');
+          return {
+            stdout: '',
+            stderr: '',
+            compileError: msg,
+            exitCode: 1,
+            executionTimeMs: Date.now() - compileStart,
+          };
+        }
+
+        let bundleJs = '';
+        let bundleCss = '';
+        for (const out of bundleResult.outputFiles || []) {
+          if (out.path.endsWith('.css')) bundleCss += out.text;
+          else if (out.path.endsWith('.js')) bundleJs += out.text;
+        }
+
+        const elapsed = Date.now() - compileStart;
+        const previewHtml = buildReactPreviewHtml(bundleJs, bundleCss);
+        return {
+          isReactPreview: true,
+          previewHtml,
+          stdout: `React app bundled (${writtenPaths.size} ${writtenPaths.size === 1 ? 'file' : 'files'}) in ${elapsed}ms.`,
+          stderr: '',
+          exitCode: 0,
+          executionTimeMs: elapsed,
+        };
+      }
+
       default:
         return {
           stdout: '',
-          stderr: `Unsupported language: '${language}'. Supported languages: c, cpp, java, python, javascript.`,
+          stderr: `Unsupported language: '${language}'. Supported languages: c, cpp, java, python, javascript, react.`,
           exitCode: 1,
           executionTimeMs: 0
         };

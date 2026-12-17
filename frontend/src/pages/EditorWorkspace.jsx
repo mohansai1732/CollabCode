@@ -12,6 +12,8 @@ import {
   Users,
   LogOut,
   ChevronLeft,
+  ChevronDown,
+  ChevronRight,
   Lock,
   Clock,
   FileCode,
@@ -19,14 +21,25 @@ import {
   Trash2,
   Edit2,
   FileText,
-  Folder
+  Folder,
+  Server,
+  Square,
+  Globe,
+  RefreshCw
 } from 'lucide-react';
 import { Panel, PanelGroup, PanelResizeHandle } from 'react-resizable-panels';
 import { useYjsRoom } from '@/hooks/useYjsRoom';
 import { useChatSocket } from '@/hooks/useChatSocket';
 import { useVisibilityPolling } from '@/hooks/useVisibilityPolling';
 import { getLanguageOption, LANGUAGE_OPTIONS, getLanguageBoilerplate } from '@/utils/languages';
-import { executeCode } from '@/services/executionApi';
+import {
+  executeCode,
+  fetchActiveServer,
+  requestRunningServer,
+  resolveLiveServerUrl,
+  startServer,
+  stopServer,
+} from '@/services/executionApi';
 import { Button } from '@/components/Button';
 import { Card } from '@/components/Card';
 
@@ -54,17 +67,128 @@ const COLORS = ['#262626', '#525252', '#16a34a', '#d97706', '#dc2626'];
 // Supported IDE extensions mapped to languages
 const EXT_TO_LANG = {
   js: 'javascript',
+  jsx: 'react',
+  ts: 'typescript',
+  tsx: 'tsx',
+  css: 'css',
+  json: 'json',
   py: 'python',
   c: 'c',
   cpp: 'cpp',
   cc: 'cpp',
   cxx: 'cpp',
   java: 'java',
+  txt: 'text',
 };
+
+const NON_EXECUTABLE_LANGS = new Set(['text', 'css', 'json']);
+const REACT_ENTRY_CANDIDATES = ['app.jsx', 'app.tsx', 'main.jsx', 'main.tsx', 'index.jsx', 'index.tsx'];
+const SERVER_ENTRY_CANDIDATES = ['server.js', 'server.ts', 'app.js', 'app.ts', 'index.js', 'index.ts'];
+
+function isServerEntryCode(code) {
+  return /\.\s*listen\s*\(|createServer\s*\(/.test(code || '');
+}
+
+function formatCountdown(totalSec) {
+  const sec = Math.max(0, Math.floor(totalSec || 0));
+  const mins = String(Math.floor(sec / 60)).padStart(2, '0');
+  const rem = String(sec % 60).padStart(2, '0');
+  return `${mins}:${rem}`;
+}
+
+function injectServerBridgeIntoPreview(html, liveServerUrl) {
+  if (!html || !liveServerUrl) return html;
+  const bridgeScript = `<script>
+(function () {
+  var base = ${JSON.stringify(liveServerUrl.replace(/\/+$/, ''))};
+  window.__COLLABCODE_SERVER_URL__ = base;
+  var origFetch = window.fetch;
+  if (typeof origFetch === 'function') {
+    window.fetch = function (input, init) {
+      try {
+        var url = typeof input === 'string' ? input : (input && input.url);
+        if (url && !url.startsWith(base)) {
+          var rewritten = null;
+          if (url.startsWith('/')) {
+            rewritten = base + url;
+          } else {
+            var m = url.match(/^https?:\\/\\/(?:localhost|127\\.0\\.0\\.1)(?::\\d+)?(\\/.*)?$/i);
+            if (m) rewritten = base + (m[1] || '/');
+          }
+          if (rewritten) {
+            input = typeof input === 'string' ? rewritten : new Request(rewritten, input);
+          }
+        }
+      } catch (e) {}
+      return origFetch.call(this, input, init);
+    };
+  }
+})();
+</script>`;
+  if (html.includes('<div id="root"></div>')) {
+    return html.replace('<div id="root"></div>', `<div id="root"></div>\n  ${bridgeScript}`);
+  }
+  return html.replace('</body>', `${bridgeScript}\n</body>`);
+}
+
+function buildFileTree(fileList) {
+  const root = { name: '', path: '', folders: new Map(), files: [] };
+  for (const file of fileList || []) {
+    const cleaned = String(file.filename || '').replace(/\\/g, '/').replace(/^\/+/, '');
+    const parts = cleaned.split('/').filter(Boolean);
+    if (parts.length <= 1) {
+      root.files.push({ ...file, displayName: cleaned || file.filename });
+      continue;
+    }
+    let node = root;
+    let accum = '';
+    for (let i = 0; i < parts.length - 1; i++) {
+      const seg = parts[i];
+      accum = accum ? `${accum}/${seg}` : seg;
+      if (!node.folders.has(seg)) {
+        node.folders.set(seg, { name: seg, path: accum, folders: new Map(), files: [] });
+      }
+      node = node.folders.get(seg);
+    }
+    node.files.push({ ...file, displayName: parts[parts.length - 1] });
+  }
+  return root;
+}
+
+function getMonacoLanguage(lang, filename) {
+  const lowerName = (filename || '').toLowerCase();
+  if (lang === 'tsx' || lowerName.endsWith('.tsx')) return 'typescript';
+  if (lang === 'typescript' || lowerName.endsWith('.ts')) return 'typescript';
+  const map = {
+    js: 'javascript',
+    javascript: 'javascript',
+    jsx: 'javascript',
+    react: 'javascript',
+    ts: 'typescript',
+    tsx: 'typescript',
+    typescript: 'typescript',
+    css: 'css',
+    json: 'json',
+    py: 'python',
+    python: 'python',
+    c: 'c',
+    h: 'c',
+    cpp: 'cpp',
+    cc: 'cpp',
+    cxx: 'cpp',
+    hpp: 'cpp',
+    java: 'java',
+    text: 'plaintext',
+    txt: 'plaintext',
+    plaintext: 'plaintext',
+  };
+  return map[lang] || 'javascript';
+}
 
 function detectLangFromFilename(name) {
   if (!name) return null;
-  const parts = name.split('.');
+  const base = name.replace(/\\/g, '/').split('/').pop();
+  const parts = base.split('.');
   if (parts.length > 1) {
     const ext = parts.pop().toLowerCase();
     if (EXT_TO_LANG[ext]) return EXT_TO_LANG[ext];
@@ -112,6 +236,21 @@ export default function EditorWorkspace() {
   // Workspace, editor & chat states
   const [output, setOutput] = useState('');
   const [outputErr, setOutputErr] = useState('');
+  const [previewHtml, setPreviewHtml] = useState('');
+  const [previewRunKey, setPreviewRunKey] = useState(0);
+  const [previewMode, setPreviewMode] = useState('react'); // 'react' | 'server'
+  const [previewExpanded, setPreviewExpanded] = useState(false);
+  const [serverState, setServerState] = useState(null);
+  const [serverLoading, setServerLoading] = useState(false);
+  const [serverRemainingSec, setServerRemainingSec] = useState(0);
+  const [serverReqMethod, setServerReqMethod] = useState('GET');
+  const [serverReqPath, setServerReqPath] = useState('/');
+  const [serverReqBody, setServerReqBody] = useState('');
+  const [serverResp, setServerResp] = useState(null);
+  const [serverTesting, setServerTesting] = useState(false);
+  const [serverPreviewPath, setServerPreviewPath] = useState('/');
+  const [serverPreviewKey, setServerPreviewKey] = useState(0);
+  const [collapsedFolders, setCollapsedFolders] = useState({});
   const [stdin, setStdin] = useState('');
   const [activeTab, setActiveTab] = useState('output');
   const [running, setRunning] = useState(false);
@@ -151,6 +290,7 @@ export default function EditorWorkspace() {
   const accessPollInFlightRef = useRef(false);
   const requestsInFlightRef = useRef(false);
   const requestRefreshTimerRef = useRef(null);
+  const previewIframeRef = useRef(null);
 
   // Track chat scroll position
   const handleChatScroll = useCallback((e) => {
@@ -493,25 +633,72 @@ export default function EditorWorkspace() {
     return COLORS[Math.abs(hash) % COLORS.length];
   }, [displayName]);
 
-  // Handle execution output broadcasted from any collaborator in the room
-  const handleRemoteCodeOutput = useCallback((data) => {
+  const applyExecutionResult = useCallback((data) => {
     if (!data) return;
-    setActiveTab('output');
     if (data.compileError) {
+      setActiveTab('output');
       setOutput('');
       setOutputErr(`[Compilation Error]\n${data.compileError}`);
-    } else {
-      const timeInfo = data.executionTimeMs !== undefined
-        ? `\n\n[Process completed in ${data.executionTimeMs}ms with exit code ${data.exitCode}]`
-        : '';
-      setOutput((data.stdout || '') + (data.stdout ? '' : 'Program finished with no output.') + timeInfo);
-      if (data.stderr) {
-        setOutputErr(data.stderr);
+      return;
+    }
+
+    if (data.isReactPreview && data.previewHtml) {
+      setPreviewHtml(data.previewHtml);
+      setPreviewMode('react');
+      setPreviewRunKey((k) => k + 1);
+      setActiveTab('preview');
+      setOutput(data.stdout || 'React app bundled cleanly.');
+      setOutputErr('');
+      return;
+    }
+
+    setActiveTab('output');
+    const timeInfo = data.executionTimeMs !== undefined
+      ? `\n\n[Process completed in ${data.executionTimeMs}ms with exit code ${data.exitCode}]`
+      : '';
+    setOutput((data.stdout || '') + (data.stdout ? '' : 'Program finished with no output.') + timeInfo);
+    setOutputErr(data.stderr || '');
+  }, []);
+
+  // Forward console/error messages from the sandboxed React preview iframe
+  useEffect(() => {
+    const onPreviewMessage = (event) => {
+      if (!previewIframeRef.current || event.source !== previewIframeRef.current.contentWindow) return;
+      const msg = event.data;
+      if (!msg || msg.source !== 'collabcode-preview') return;
+      const line = msg.level === 'warn' ? `[warn] ${msg.text}` : msg.text;
+      if (msg.level === 'error') {
+        setOutputErr((prev) => (prev ? `${prev}\n${line}` : line));
       } else {
-        setOutputErr('');
+        setOutput((prev) => (prev ? `${prev}\n${line}` : line));
       }
+    };
+    window.addEventListener('message', onPreviewMessage);
+    return () => window.removeEventListener('message', onPreviewMessage);
+  }, []);
+
+  const handleServerStatusEvent = useCallback((data) => {
+    if (!data) return;
+    if (data.running) {
+      setServerState(data);
+      setServerRemainingSec(Math.max(0, Math.floor((data.expiresAt - Date.now()) / 1000)));
+    } else {
+      setServerState((prev) => {
+        if (!prev && !data.stopReason) return null;
+        return {
+          ...(prev || {}),
+          ...data,
+          running: false,
+        };
+      });
+      setServerRemainingSec(0);
     }
   }, []);
+
+  // Handle execution output broadcasted from any collaborator in the room
+  const handleRemoteCodeOutput = useCallback((data) => {
+    applyExecutionResult(data);
+  }, [applyExecutionResult]);
 
   const { peerCount, messages, sendMessage } = useChatSocket(
     hasAccess && !removedInfo.isRemoved ? roomId : null,
@@ -523,7 +710,64 @@ export default function EditorWorkspace() {
       onRoomRemoved: handleRoomRemoved,
       onCodeOutput: handleRemoteCodeOutput,
       onRequestUpdated: handleRequestUpdated,
+      onServerStatus: handleServerStatusEvent,
     }
+  );
+
+  // Sync active server state on join/reload and while running (for live logs & 10-min TTL)
+  const syncActiveServer = useCallback(async () => {
+    if (!roomId || !hasAccess || removedInfo.isRemoved) return;
+    try {
+      const data = await fetchActiveServer(roomId);
+      if (data?.running) {
+        setServerState(data);
+        setServerRemainingSec(Math.max(0, Math.floor((data.expiresAt - Date.now()) / 1000)));
+      } else {
+        setServerState((prev) => (prev ? { ...prev, ...data, running: false } : null));
+        setServerRemainingSec(0);
+      }
+    } catch {
+      // ignore transient server poll failures
+    }
+  }, [roomId, hasAccess, removedInfo.isRemoved]);
+
+  useEffect(() => {
+    if (hasAccess && !removedInfo.isRemoved) {
+      syncActiveServer();
+    }
+  }, [hasAccess, removedInfo.isRemoved, syncActiveServer]);
+
+  useVisibilityPolling(
+    syncActiveServer,
+    3000,
+    { enabled: Boolean(hasAccess && !removedInfo.isRemoved && serverState?.running), immediate: false, focusCooldownMs: 2000 }
+  );
+
+  useEffect(() => {
+    if (!serverState?.running || !serverState?.expiresAt) {
+      setServerRemainingSec(0);
+      return;
+    }
+    const tick = () => {
+      const rem = Math.max(0, Math.floor((serverState.expiresAt - Date.now()) / 1000));
+      setServerRemainingSec(rem);
+      if (rem <= 0) {
+        setServerState((prev) => (prev ? { ...prev, running: false, stopReason: 'expired' } : null));
+      }
+    };
+    tick();
+    const timer = setInterval(tick, 1000);
+    return () => clearInterval(timer);
+  }, [serverState?.running, serverState?.expiresAt]);
+
+  const liveServerUrl = useMemo(() => {
+    if (!serverState?.running || !serverState?.livePath) return '';
+    return resolveLiveServerUrl(serverState.livePath);
+  }, [serverState?.running, serverState?.livePath]);
+
+  const effectivePreviewHtml = useMemo(
+    () => injectServerBridgeIntoPreview(previewHtml, liveServerUrl),
+    [previewHtml, liveServerUrl]
   );
 
   // Auto-scroll chat to bottom when messages update
@@ -606,20 +850,7 @@ export default function EditorWorkspace() {
     const lang = file.language || langs?.get(file.id) || detectLangFromFilename(file.filename) || 'javascript';
     const uri = monacoNs.Uri.parse(`file:///${roomId}/${file.id}/${file.filename}`);
 
-    const MONACO_LANG_MAP = {
-      js: 'javascript',
-      javascript: 'javascript',
-      py: 'python',
-      python: 'python',
-      c: 'c',
-      cpp: 'cpp',
-      cc: 'cpp',
-      cxx: 'cpp',
-      h: 'c',
-      hpp: 'cpp',
-      java: 'java',
-    };
-    const monacoLang = MONACO_LANG_MAP[lang] || lang || 'javascript';
+    const monacoLang = getMonacoLanguage(lang, file.filename);
 
     let model = monacoNs.editor.getModel(uri);
     if (!model) {
@@ -682,6 +913,24 @@ export default function EditorWorkspace() {
   const handleEditorMount = (editor, monacoNs) => {
     editorRef.current = editor;
     monacoNsRef.current = monacoNs;
+
+    const tsDefaults = monacoNs.languages?.typescript;
+    if (tsDefaults) {
+      const jsxOptions = {
+        allowJs: true,
+        allowNonTsExtensions: true,
+        jsx: tsDefaults.JsxEmit?.ReactJSX ?? 4,
+      };
+      tsDefaults.javascriptDefaults?.setCompilerOptions({
+        ...tsDefaults.javascriptDefaults.getCompilerOptions(),
+        ...jsxOptions,
+      });
+      tsDefaults.typescriptDefaults?.setCompilerOptions({
+        ...tsDefaults.typescriptDefaults.getCompilerOptions(),
+        ...jsxOptions,
+      });
+    }
+
     if (activeFile) {
       bindActiveFile(editor, monacoNs, activeFile);
     }
@@ -722,15 +971,16 @@ export default function EditorWorkspace() {
     e?.preventDefault();
     if (!roomId) return;
 
-    const cleanName = newFileName.trim();
+    const cleanName = newFileName.trim().replace(/\\/g, '/').replace(/^\.\//, '');
     if (!cleanName) {
       setFileCreateError('Please enter a filename.');
       return;
     }
 
-    const parts = cleanName.split('.');
+    const baseName = cleanName.split('/').pop() || '';
+    const parts = baseName.split('.');
     if (parts.length < 2 || !parts[parts.length - 1].trim()) {
-      setFileCreateError('Please include a valid file extension (e.g. script.js, utils.py).');
+      setFileCreateError('Please include a valid file extension (e.g. App.jsx, routes/users.js, notes.txt).');
       return;
     }
 
@@ -755,6 +1005,19 @@ export default function EditorWorkspace() {
       // Update local state
       setFiles(prev => [...prev, newFile]);
       setActiveFileId(newFile.id);
+      if (cleanName.includes('/')) {
+        const segs = cleanName.split('/');
+        segs.pop();
+        setCollapsedFolders((prev) => {
+          const next = { ...prev };
+          let acc = '';
+          for (const s of segs) {
+            acc = acc ? `${acc}/${s}` : s;
+            next[acc] = false;
+          }
+          return next;
+        });
+      }
 
       // Initialize in Yjs doc
       if (doc && langs) {
@@ -782,7 +1045,7 @@ export default function EditorWorkspace() {
     e?.preventDefault();
     if (!roomId || !fileToRename) return;
 
-    const cleanName = renameFileName.trim();
+    const cleanName = renameFileName.trim().replace(/\\/g, '/').replace(/^\.\//, '');
     if (!cleanName) {
       setFileRenameError('Please enter a filename.');
       return;
@@ -793,9 +1056,10 @@ export default function EditorWorkspace() {
       return;
     }
 
-    const parts = cleanName.split('.');
+    const baseName = cleanName.split('/').pop() || '';
+    const parts = baseName.split('.');
     if (parts.length < 2 || !parts[parts.length - 1].trim()) {
-      setFileRenameError('Please include a valid file extension (e.g. script.js, index.py).');
+      setFileRenameError('Please include a valid file extension (e.g. App.jsx, routes/users.js, notes.txt).');
       return;
     }
 
@@ -920,6 +1184,131 @@ export default function EditorWorkspace() {
     }
   };
 
+  const gatherRoomFiles = useCallback((activeContent) => {
+    const roomFiles = {};
+    for (const f of files) {
+      const yText = doc?.getText(f.id);
+      const syncedText = yText && (hydratedRef.current || yText.length > 0) ? yText.toString() : (f.content || '');
+      roomFiles[f.filename] = f.id === activeFile?.id ? activeContent : syncedText;
+    }
+    return roomFiles;
+  }, [files, doc, activeFile?.id]);
+
+  const handleStartServer = async (explicitFile, explicitContent) => {
+    if (!doc || !activeFile) return;
+    try {
+      setServerLoading(true);
+      setOutputErr('');
+      const content = explicitContent !== undefined ? explicitContent : (editorRef.current?.getValue() || '');
+      let targetFile = explicitFile || activeFile;
+      const targetLang = detectLangFromFilename(targetFile.filename);
+
+      if (targetLang !== 'javascript' && targetLang !== 'typescript') {
+        const candidate =
+          files.find((f) => SERVER_ENTRY_CANDIDATES.includes((f.filename || '').split('/').pop().toLowerCase())) ||
+          files.find((f) => {
+            const l = detectLangFromFilename(f.filename);
+            return l === 'javascript' || l === 'typescript';
+          });
+        if (!candidate) {
+          setActiveTab('output');
+          setOutputErr('Create or open a .js / .ts server file (e.g. server.js) to start a server.');
+          return;
+        }
+        targetFile = candidate;
+      }
+
+      const roomFiles = gatherRoomFiles(content);
+      const entryCode = roomFiles[targetFile.filename] || '';
+      if (!entryCode.trim()) {
+        setActiveTab('output');
+        setOutputErr('Server file is empty.');
+        return;
+      }
+
+      const data = await startServer({
+        roomId,
+        entryFile: targetFile.filename,
+        code: entryCode,
+        files: roomFiles,
+      });
+
+      if (data.compileError) {
+        setActiveTab('output');
+        setOutput('');
+        setOutputErr(`[Compilation Error]\n${data.compileError}`);
+        return;
+      }
+      if (!data.running) {
+        setActiveTab('output');
+        setOutput('');
+        setOutputErr(data.stderr || 'Server failed to start.');
+        return;
+      }
+
+      setServerState(data);
+      setServerResp(null);
+      setServerRemainingSec(Math.max(0, Math.floor((data.expiresAt - Date.now()) / 1000)));
+      setActiveTab('server');
+      setOutput(data.logs || `Server started from ${data.entryFile} (10m max runtime).`);
+      setOutputErr('');
+    } catch (e) {
+      console.error('Start server error:', e);
+      setActiveTab('output');
+      setOutputErr(e.response?.data?.error || e.response?.data?.message || e.message || 'Failed to start server');
+    } finally {
+      setServerLoading(false);
+    }
+  };
+
+  const handleStopServer = async () => {
+    if (!roomId || !serverState?.serverId) return;
+    try {
+      setServerLoading(true);
+      const data = await stopServer({ roomId, serverId: serverState.serverId });
+      setServerState((prev) => ({ ...(prev || {}), ...data, running: false }));
+      setServerRemainingSec(0);
+    } catch (e) {
+      console.error('Stop server error:', e);
+    } finally {
+      setServerLoading(false);
+    }
+  };
+
+  const handleSendServerRequest = async (e) => {
+    e?.preventDefault();
+    if (!roomId || !serverState?.serverId || !serverState?.running) return;
+    try {
+      setServerTesting(true);
+      const res = await requestRunningServer({
+        roomId,
+        serverId: serverState.serverId,
+        method: serverReqMethod,
+        path: serverReqPath || '/',
+        body: serverReqBody,
+      });
+      setServerResp(res);
+      syncActiveServer();
+    } catch (err) {
+      setServerResp({
+        status: err?.response?.status || 500,
+        contentType: 'text/plain',
+        body: err?.message || 'Request failed',
+      });
+    } finally {
+      setServerTesting(false);
+    }
+  };
+
+  const handleOpenServerPreview = (routePath) => {
+    const clean = (routePath || serverReqPath || '/').trim() || '/';
+    const normalized = clean.startsWith('/') ? clean : `/${clean}`;
+    setServerPreviewPath(normalized);
+    setPreviewMode('server');
+    setServerPreviewKey((k) => k + 1);
+    setActiveTab('preview');
+  };
+
   const handleRun = async () => {
     try {
       setRunning(true);
@@ -933,35 +1322,62 @@ export default function EditorWorkspace() {
         return;
       }
 
+      if (activeLanguage === 'text') {
+        setOutput('');
+        setOutputErr('Plain text (.txt) files cannot be executed.');
+        setRunning(false);
+        return;
+      }
+
       const content = editorRef.current?.getValue() || '';
-      if (!content.trim()) {
+      let targetFile = activeFile;
+      let targetLang = activeLanguage;
+
+      if (activeLanguage === 'css' || activeLanguage === 'json') {
+        const candidate =
+          files.find((f) => REACT_ENTRY_CANDIDATES.includes((f.filename || '').split('/').pop().toLowerCase())) ||
+          files.find((f) => {
+            const lang = detectLangFromFilename(f.filename);
+            return lang === 'react' || lang === 'tsx';
+          });
+        if (!candidate) {
+          setOutput('');
+          setOutputErr('Open a code or React (.jsx/.tsx) file to run.');
+          setRunning(false);
+          return;
+        }
+        targetFile = candidate;
+        targetLang = detectLangFromFilename(candidate.filename);
+      }
+
+      const roomFiles = gatherRoomFiles(content);
+      const entryCode = roomFiles[targetFile.filename] || '';
+
+      if (!entryCode.trim()) {
         setOutputErr('Code editor is empty');
         setRunning(false);
         return;
       }
 
+      if ((targetLang === 'javascript' || targetLang === 'typescript') && isServerEntryCode(entryCode)) {
+        setRunning(false);
+        await handleStartServer(targetFile, content);
+        return;
+      }
+
+      const isMultiFileLang = targetLang === 'react' || targetLang === 'tsx' || targetLang === 'javascript' || targetLang === 'typescript';
+
       const response = await executeCode({
         roomId,
-        language: activeLanguage,
-        code: content,
+        language: targetLang,
+        entryFile: targetFile.filename,
+        code: entryCode,
+        files: isMultiFileLang ? roomFiles : undefined,
         stdin: stdin || '',
         broadcast: true,
       });
 
-      if (response.compileError) {
-        setOutput('');
-        setOutputErr(`[Compilation Error]\n${response.compileError}`);
-      } else {
-        const timeInfo = response.executionTimeMs !== undefined
-          ? `\n\n[Process completed in ${response.executionTimeMs}ms with exit code ${response.exitCode}]`
-          : '';
-        setOutput((response.stdout || '') + (response.stdout ? '' : 'Program finished with no output.') + timeInfo);
-        if (response.stderr) {
-          setOutputErr(response.stderr);
-        } else {
-          setOutputErr('');
-        }
-      }
+      applyExecutionResult(response);
     } catch (e) {
       console.error('Run error:', e);
       const errMsg = e.response?.data?.message || e.response?.data?.error || e.message || 'Execution failed';
@@ -1229,7 +1645,50 @@ export default function EditorWorkspace() {
             </Button>
           )}
 
-          <Button size="sm" onClick={handleRun} disabled={running} className="gap-2 bg-[#16a34a] hover:bg-[#15803d] text-white border-none shadow-sm">
+          {serverState?.running && (
+            <div className="flex items-center gap-2 px-2.5 py-1 rounded-lg bg-[#ecfdf5] border border-[#a7f3d0] text-xs">
+              <span className="w-2 h-2 rounded-full bg-[#16a34a] animate-pulse" />
+              <button
+                type="button"
+                onClick={() => setActiveTab('server')}
+                className="font-mono font-semibold text-[#166534] hover:underline cursor-pointer"
+                title="View running Express/Node server"
+              >
+                {serverState.entryFile} · {formatCountdown(serverRemainingSec)}
+              </button>
+              <button
+                type="button"
+                onClick={handleStopServer}
+                disabled={serverLoading}
+                className="text-[#dc2626] hover:bg-[#fecaca]/60 p-0.5 rounded cursor-pointer"
+                title="Stop Server"
+              >
+                <Square className="w-3 h-3 fill-current" />
+              </button>
+            </div>
+          )}
+
+          {(activeLanguage === 'javascript' || activeLanguage === 'typescript') && !serverState?.running && (
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => handleStartServer()}
+              disabled={serverLoading || running}
+              className="gap-1.5 bg-[#f4f4f6] text-[#262626] border-[#d4d4d8] hover:bg-[#e7e7ec]"
+              title="Run as persistent Node/Express server (10 min max)"
+            >
+              <Server className="w-3.5 h-3.5" />
+              {serverLoading ? 'Starting...' : 'Run Server'}
+            </Button>
+          )}
+
+          <Button
+            size="sm"
+            onClick={handleRun}
+            disabled={running || serverLoading || activeLanguage === 'text'}
+            title={activeLanguage === 'text' ? 'Plain text (.txt) files cannot be executed' : 'Run code'}
+            className="gap-2 bg-[#16a34a] hover:bg-[#15803d] text-white border-none shadow-sm disabled:opacity-50 disabled:cursor-not-allowed"
+          >
             <Play className="w-4 h-4" />
             {running ? 'Running...' : 'Run'}
           </Button>
@@ -1262,59 +1721,114 @@ export default function EditorWorkspace() {
                 </button>
               </div>
 
-              <div className="space-y-1 max-h-48 overflow-y-auto pr-1">
-                {files.map((file) => {
-                  const isActive = file.id === activeFile?.id;
-                  return (
-                    <div
-                      key={file.id}
-                      onClick={() => setActiveFileId(file.id)}
-                      className={`group flex items-center justify-between px-2.5 py-1.5 rounded-lg cursor-pointer text-xs transition border ${isActive
-                        ? 'bg-[#ffffff] text-[#262626] border-[#d4d4d8] shadow-xs font-semibold'
-                        : 'text-[#525252] hover:text-[#262626] hover:bg-[#e5e5ea] border-transparent'
-                        }`}
-                    >
-                      <div className="flex items-center gap-2 min-w-0">
-                        <FileCode className={`w-3.5 h-3.5 shrink-0 ${isActive ? 'text-[#262626]' : 'text-[#737373]'}`} />
-                        <span className="truncate">{file.filename}</span>
-                      </div>
-
-                      <div className="flex items-center gap-1.5">
-                        <span className={`text-[10px] uppercase font-mono px-1 py-0.5 rounded border ${isActive ? 'text-[#262626] bg-[#f4f4f6] border-[#d4d4d8]' : 'text-[#525252] bg-[#ffffff]/70 border-[#dfdfe4]'}`}>
-                          {file.language || 'code'}
-                        </span>
-                        <div className="opacity-0 group-hover:opacity-100 transition flex items-center">
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              setFileToRename(file);
-                              setRenameFileName(file.filename);
-                              setShowRenameFileModal(true);
-                            }}
-                            className="text-[#525252] hover:text-[#262626] hover:bg-[#e5e5ea] p-0.5 rounded mr-0.5"
-                            title="Rename file"
-                          >
-                            <Edit2 className="w-3 h-3" />
-                          </button>
-                          {files.length > 1 && (
-                            <button
-                              type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setFileToDelete(file);
-                              }}
-                              className="text-[#dc2626] hover:bg-[#dc2626] hover:text-white p-0.5 rounded transition-colors"
-                              title="Delete file"
+              <div className="space-y-0.5 max-h-56 overflow-y-auto pr-1">
+                {(() => {
+                  const tree = buildFileTree(files);
+                  const renderNode = (node, depth = 0) => {
+                    const folderList = Array.from(node.folders.values()).sort((a, b) => a.name.localeCompare(b.name));
+                    const fileItems = [...node.files].sort((a, b) => a.displayName.localeCompare(b.displayName));
+                    return (
+                      <>
+                        {folderList.map((folder) => {
+                          const isCollapsed = !!collapsedFolders[folder.path];
+                          return (
+                            <div key={folder.path}>
+                              <div
+                                onClick={() =>
+                                  setCollapsedFolders((prev) => ({ ...prev, [folder.path]: !prev[folder.path] }))
+                                }
+                                style={{ paddingLeft: `${8 + depth * 12}px` }}
+                                className="group flex items-center justify-between pr-2 py-1 rounded-lg cursor-pointer text-xs text-[#3f3f46] hover:bg-[#e5e5ea]"
+                              >
+                                <div className="flex items-center gap-1.5 min-w-0 font-medium">
+                                  {isCollapsed ? (
+                                    <ChevronRight className="w-3.5 h-3.5 shrink-0 text-[#737373]" />
+                                  ) : (
+                                    <ChevronDown className="w-3.5 h-3.5 shrink-0 text-[#737373]" />
+                                  )}
+                                  <Folder className="w-3.5 h-3.5 shrink-0 text-[#525252]" />
+                                  <span className="truncate">{folder.name}</span>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setFileCreateError('');
+                                    setNewFileName(`${folder.path}/`);
+                                    setShowNewFileModal(true);
+                                  }}
+                                  className="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-[#d4d4d8] text-[#262626] cursor-pointer"
+                                  title={`New file in ${folder.path}/`}
+                                >
+                                  <Plus className="w-3 h-3" />
+                                </button>
+                              </div>
+                              {!isCollapsed && renderNode(folder, depth + 1)}
+                            </div>
+                          );
+                        })}
+                        {fileItems.map((file) => {
+                          const isActive = file.id === activeFile?.id;
+                          return (
+                            <div
+                              key={file.id}
+                              onClick={() => setActiveFileId(file.id)}
+                              style={{ paddingLeft: `${10 + depth * 12}px` }}
+                              className={`group flex items-center justify-between pr-2 py-1.5 rounded-lg cursor-pointer text-xs transition border ${isActive
+                                ? 'bg-[#ffffff] text-[#262626] border-[#d4d4d8] shadow-xs font-semibold'
+                                : 'text-[#525252] hover:text-[#262626] hover:bg-[#e5e5ea] border-transparent'
+                                }`}
                             >
-                              <Trash2 className="w-3 h-3" />
-                            </button>
-                          )}
-                        </div>
-                      </div>
-                    </div>
-                  );
-                })}
+                              <div className="flex items-center gap-2 min-w-0">
+                                {(file.language === 'text' || file.filename?.toLowerCase().endsWith('.txt')) ? (
+                                  <FileText className={`w-3.5 h-3.5 shrink-0 ${isActive ? 'text-[#262626]' : 'text-[#737373]'}`} />
+                                ) : (
+                                  <FileCode className={`w-3.5 h-3.5 shrink-0 ${isActive ? 'text-[#262626]' : 'text-[#737373]'}`} />
+                                )}
+                                <span className="truncate">{file.displayName}</span>
+                              </div>
+
+                              <div className="flex items-center gap-1.5">
+                                <span className={`text-[10px] uppercase font-mono px-1 py-0.5 rounded border ${isActive ? 'text-[#262626] bg-[#f4f4f6] border-[#d4d4d8]' : 'text-[#525252] bg-[#ffffff]/70 border-[#dfdfe4]'}`}>
+                                  {file.language || 'code'}
+                                </span>
+                                <div className="opacity-0 group-hover:opacity-100 transition flex items-center">
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setFileToRename(file);
+                                      setRenameFileName(file.filename);
+                                      setShowRenameFileModal(true);
+                                    }}
+                                    className="text-[#525252] hover:text-[#262626] hover:bg-[#e5e5ea] p-0.5 rounded mr-0.5"
+                                    title="Rename file"
+                                  >
+                                    <Edit2 className="w-3 h-3" />
+                                  </button>
+                                  {files.length > 1 && (
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setFileToDelete(file);
+                                      }}
+                                      className="text-[#dc2626] hover:bg-[#dc2626] hover:text-white p-0.5 rounded transition-colors"
+                                      title="Delete file"
+                                    >
+                                      <Trash2 className="w-3 h-3" />
+                                    </button>
+                                  )}
+                                </div>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </>
+                    );
+                  };
+                  return renderNode(tree, 0);
+                })()}
               </div>
             </div>
 
@@ -1421,7 +1935,7 @@ export default function EditorWorkspace() {
             <Editor
               height="100%"
               theme="light"
-              language={activeLanguage}
+              language={getMonacoLanguage(activeLanguage, activeFile?.filename)}
               onMount={handleEditorMount}
               options={{
                 minimap: { enabled: false },
@@ -1489,8 +2003,8 @@ export default function EditorWorkspace() {
         )}
       </PanelGroup>
 
-      {/* Footer: Terminal / Input Tabs */}
-      <div className="h-56 bg-[#f7f7f8] border-t border-[#dfdfe4] flex flex-col">
+      {/* Footer: Terminal / Input / Preview / Express Server Tabs */}
+      <div className={`${previewExpanded && (activeTab === 'preview' || activeTab === 'server') ? 'h-96' : 'h-60'} bg-[#f7f7f8] border-t border-[#dfdfe4] flex flex-col transition-all duration-150`}>
         {/* Tab Bar */}
         <div className="flex items-center px-4 bg-[#ececef] border-b border-[#dcdce0]">
           <button
@@ -1511,8 +2025,43 @@ export default function EditorWorkspace() {
           >
             Terminal Output
           </button>
+          {(previewHtml || serverState?.running || activeLanguage === 'react' || activeLanguage === 'tsx') && (
+            <button
+              onClick={() => {
+                if (!previewHtml && serverState?.running) setPreviewMode('server');
+                setActiveTab('preview');
+              }}
+              className={`px-4 py-2 text-xs font-semibold uppercase tracking-wider border-b-2 transition-colors cursor-pointer ${activeTab === 'preview'
+                ? 'border-[#262626] text-[#262626] bg-[#ffffff]'
+                : 'border-transparent text-[#6e6e73] hover:text-[#262626] hover:bg-[#f4f4f6]'
+                }`}
+            >
+              Preview
+            </button>
+          )}
+          {(serverState || activeLanguage === 'javascript' || activeLanguage === 'typescript') && (
+            <button
+              onClick={() => setActiveTab('server')}
+              className={`px-4 py-2 text-xs font-semibold uppercase tracking-wider border-b-2 transition-colors cursor-pointer flex items-center gap-1.5 ${activeTab === 'server'
+                ? 'border-[#262626] text-[#262626] bg-[#ffffff]'
+                : 'border-transparent text-[#6e6e73] hover:text-[#262626] hover:bg-[#f4f4f6]'
+                }`}
+            >
+              {serverState?.running && <span className="w-1.5 h-1.5 rounded-full bg-[#16a34a] animate-pulse" />}
+              Server
+            </button>
+          )}
 
           <div className="ml-auto flex items-center gap-3">
+            {(activeTab === 'preview' || activeTab === 'server') && (
+              <button
+                type="button"
+                onClick={() => setPreviewExpanded((v) => !v)}
+                className="text-[11px] font-medium text-[#525252] hover:text-[#262626] px-2 py-0.5 rounded border border-[#d4d4d8] bg-[#ffffff] cursor-pointer"
+              >
+                {previewExpanded ? 'Collapse' : 'Expand'}
+              </button>
+            )}
             <span className="text-[#6e6e73] text-[10px] uppercase font-mono">{activeFile?.filename || 'No File'}</span>
             {output && <span className="text-[#16a34a] text-xs lowercase font-bold">Success</span>}
             {outputErr && <span className="text-[#dc2626] text-xs lowercase font-bold">Error</span>}
@@ -1534,6 +2083,193 @@ export default function EditorWorkspace() {
               {outputErr && <pre className="text-[#dc2626] whitespace-pre-wrap">{outputErr}</pre>}
               {output && <pre className="text-[#262626] whitespace-pre-wrap">{output}</pre>}
               {!output && !outputErr && <p className="text-[#9a9aa0] italic">Ready to run code...</p>}
+            </div>
+          )}
+          {activeTab === 'preview' && (
+            <div className="absolute inset-0 w-full h-full flex flex-col bg-[#ffffff]">
+              <div className="flex items-center gap-2 px-3 py-1.5 bg-[#f7f7f8] border-b border-[#e2e2e6] text-xs">
+                {previewHtml && (
+                  <button
+                    type="button"
+                    onClick={() => setPreviewMode('react')}
+                    className={`px-2 py-0.5 rounded font-medium cursor-pointer ${previewMode === 'react' ? 'bg-[#262626] text-white' : 'bg-[#ffffff] text-[#525252] border border-[#d4d4d8]'}`}
+                  >
+                    React App
+                  </button>
+                )}
+                {serverState?.running && (
+                  <button
+                    type="button"
+                    onClick={() => setPreviewMode('server')}
+                    className={`px-2 py-0.5 rounded font-medium cursor-pointer ${previewMode === 'server' ? 'bg-[#262626] text-white' : 'bg-[#ffffff] text-[#525252] border border-[#d4d4d8]'}`}
+                  >
+                    Express Route
+                  </button>
+                )}
+                {previewMode === 'server' && liveServerUrl && (
+                  <div className="flex items-center gap-1.5 flex-1 ml-2">
+                    <Globe className="w-3.5 h-3.5 text-[#737373]" />
+                    <input
+                      type="text"
+                      value={serverPreviewPath}
+                      onChange={(e) => setServerPreviewPath(e.target.value)}
+                      onKeyDown={(e) => e.key === 'Enter' && setServerPreviewKey((k) => k + 1)}
+                      placeholder="/"
+                      className="flex-1 bg-[#ffffff] border border-[#d4d4d8] rounded px-2 py-0.5 font-mono text-xs text-[#262626] outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setServerPreviewKey((k) => k + 1)}
+                      className="px-2 py-0.5 rounded bg-[#ffffff] border border-[#d4d4d8] hover:bg-[#f4f4f6] text-[#262626] cursor-pointer flex items-center gap-1"
+                    >
+                      <RefreshCw className="w-3 h-3" />
+                      Load
+                    </button>
+                  </div>
+                )}
+                {previewMode === 'react' && liveServerUrl && (
+                  <span className="ml-auto text-[11px] text-[#166534] font-mono">
+                    Connected to {serverState.entryFile} ({formatCountdown(serverRemainingSec)})
+                  </span>
+                )}
+              </div>
+
+              <div className="flex-1 relative bg-[#ffffff]">
+                {previewMode === 'server' && liveServerUrl ? (
+                  <iframe
+                    key={`srv-${serverPreviewKey}-${liveServerUrl}`}
+                    title="Express Server Preview"
+                    sandbox="allow-scripts allow-forms"
+                    src={`${liveServerUrl}${serverPreviewPath.startsWith('/') ? serverPreviewPath : `/${serverPreviewPath}`}`}
+                    className="w-full h-full border-0 bg-[#ffffff]"
+                  />
+                ) : effectivePreviewHtml ? (
+                  <iframe
+                    ref={previewIframeRef}
+                    key={`react-${previewRunKey}-${liveServerUrl}`}
+                    title="React Live Preview"
+                    sandbox="allow-scripts"
+                    srcDoc={effectivePreviewHtml}
+                    className="w-full h-full border-0 bg-[#ffffff]"
+                  />
+                ) : (
+                  <div className="w-full h-full flex items-center justify-center text-sm text-[#9a9aa0] italic">
+                    Click Run to build and preview your React or Express app...
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+          {activeTab === 'server' && (
+            <div className="absolute inset-0 w-full h-full overflow-y-auto p-4 bg-[#f7f7f8] flex flex-col gap-3 custom-scrollbar">
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-[#e2e2e6]">
+                <div className="flex items-center gap-2 text-xs">
+                  <span className={`w-2 h-2 rounded-full ${serverState?.running ? 'bg-[#16a34a] animate-pulse' : 'bg-[#9a9aa0]'}`} />
+                  {serverState?.running ? (
+                    <span className="text-[#262626] font-medium">
+                      Running <strong className="font-mono">{serverState.entryFile}</strong> · Expires in{' '}
+                      <strong className="font-mono text-[#166534]">{formatCountdown(serverRemainingSec)}</strong> (10m max)
+                    </span>
+                  ) : (
+                    <span className="text-[#525252]">
+                      {serverState?.stopReason === 'expired'
+                        ? 'Server stopped after 10-minute maximum runtime.'
+                        : serverState
+                          ? `Server ${serverState.stopReason || 'stopped'}.`
+                          : 'No Node/Express server running yet.'}
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-center gap-2">
+                  {serverState?.running && (
+                    <button
+                      type="button"
+                      onClick={() => handleOpenServerPreview(serverReqPath)}
+                      className="px-2.5 py-1 text-xs rounded-lg bg-[#ffffff] border border-[#d4d4d8] hover:bg-[#e7e7ec] text-[#262626] font-medium cursor-pointer flex items-center gap-1"
+                    >
+                      <Globe className="w-3.5 h-3.5" />
+                      Open in Preview
+                    </button>
+                  )}
+                  {serverState?.running ? (
+                    <button
+                      type="button"
+                      onClick={handleStopServer}
+                      disabled={serverLoading}
+                      className="px-2.5 py-1 text-xs rounded-lg bg-[#fef2f2] border border-[#fecaca] hover:bg-[#dc2626] hover:text-white text-[#dc2626] font-medium cursor-pointer"
+                    >
+                      Stop Server
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => handleStartServer()}
+                      disabled={serverLoading}
+                      className="px-2.5 py-1 text-xs rounded-lg bg-[#262626] hover:bg-[#3f3f46] text-white font-medium cursor-pointer"
+                    >
+                      {serverLoading ? 'Starting...' : 'Start Server'}
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {serverState?.running && (
+                <form onSubmit={handleSendServerRequest} className="flex flex-col gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <select
+                      value={serverReqMethod}
+                      onChange={(e) => setServerReqMethod(e.target.value)}
+                      className="bg-[#ffffff] border border-[#d4d4d8] rounded-lg px-2 py-1.5 text-xs font-mono font-semibold text-[#262626]"
+                    >
+                      <option value="GET">GET</option>
+                      <option value="POST">POST</option>
+                      <option value="PUT">PUT</option>
+                      <option value="PATCH">PATCH</option>
+                      <option value="DELETE">DELETE</option>
+                    </select>
+                    <input
+                      type="text"
+                      value={serverReqPath}
+                      onChange={(e) => setServerReqPath(e.target.value)}
+                      placeholder="/api/hello"
+                      className="flex-1 min-w-[160px] bg-[#ffffff] border border-[#d4d4d8] rounded-lg px-3 py-1.5 text-xs font-mono text-[#262626] outline-none focus:border-[#262626]"
+                    />
+                    <button
+                      type="submit"
+                      disabled={serverTesting}
+                      className="px-3 py-1.5 rounded-lg bg-[#16a34a] hover:bg-[#15803d] text-white text-xs font-medium cursor-pointer disabled:opacity-50"
+                    >
+                      {serverTesting ? 'Sending...' : 'Send Request'}
+                    </button>
+                  </div>
+                  {['POST', 'PUT', 'PATCH'].includes(serverReqMethod) && (
+                    <textarea
+                      rows={2}
+                      value={serverReqBody}
+                      onChange={(e) => setServerReqBody(e.target.value)}
+                      placeholder='JSON body, e.g. {"name":"CollabCode"}'
+                      className="w-full bg-[#ffffff] border border-[#d4d4d8] rounded-lg p-2 text-xs font-mono text-[#262626] outline-none focus:border-[#262626]"
+                    />
+                  )}
+                </form>
+              )}
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 flex-1 min-h-0">
+                <div className="bg-[#ffffff] border border-[#e2e2e6] rounded-lg p-2.5 overflow-y-auto font-mono text-xs">
+                  <div className="text-[10px] uppercase tracking-wider text-[#737373] mb-1">
+                    Response {serverResp ? `(${serverResp.status})` : ''}
+                  </div>
+                  <pre className="whitespace-pre-wrap text-[#262626]">
+                    {serverResp ? serverResp.body : 'Send a request above or call routes from your React App Preview.'}
+                  </pre>
+                </div>
+                <div className="bg-[#ffffff] border border-[#e2e2e6] rounded-lg p-2.5 overflow-y-auto font-mono text-xs">
+                  <div className="text-[10px] uppercase tracking-wider text-[#737373] mb-1">Server Logs</div>
+                  <pre className="whitespace-pre-wrap text-[#262626]">
+                    {serverState?.logs || 'Waiting for server stdout/stderr...'}
+                  </pre>
+                </div>
+              </div>
             </div>
           )}
         </div>
@@ -1565,7 +2301,7 @@ export default function EditorWorkspace() {
                     setNewFileName(e.target.value);
                     setFileCreateError('');
                   }}
-                  placeholder="e.g. script.js, index.py, main.cpp, Main.java"
+                  placeholder="e.g. App.jsx, components/Button.jsx, styles.css, notes.txt"
                   autoFocus
                   required
                   className="w-full bg-[#fafafa] border border-[#d4d4d8] rounded-xl px-3.5 py-2.5 text-sm text-[#262626] focus:border-[#262626] focus:bg-[#ffffff] focus:ring-1 focus:ring-[#262626] focus:outline-none transition font-mono placeholder-[#9a9aa0]"
@@ -1587,7 +2323,7 @@ export default function EditorWorkspace() {
                     )
                   ) : (
                     <span className="text-[#737373]">
-                      Must include extension (e.g. <span className="font-mono text-[#525252]">.js, .py, .c, .cpp, .java</span>)
+                      Must include extension (e.g. <span className="font-mono text-[#525252]">.js, .jsx, .ts, .tsx, .css, .json, .py, .c, .cpp, .java, .txt</span>)
                     </span>
                   )}
                 </div>
@@ -1644,7 +2380,7 @@ export default function EditorWorkspace() {
                     setRenameFileName(e.target.value);
                     setFileRenameError('');
                   }}
-                  placeholder="e.g. script.js, index.py, main.cpp, Main.java"
+                  placeholder="e.g. App.jsx, components/Button.jsx, styles.css, notes.txt"
                   autoFocus
                   required
                   className="w-full bg-[#fafafa] border border-[#d4d4d8] rounded-xl px-3.5 py-2.5 text-sm text-[#262626] focus:border-[#262626] focus:bg-[#ffffff] focus:ring-1 focus:ring-[#262626] focus:outline-none transition font-mono placeholder-[#9a9aa0]"
@@ -1657,7 +2393,7 @@ export default function EditorWorkspace() {
                     </span>
                   ) : (
                     <span className="text-[#737373]">
-                      Must include extension (e.g. <span className="font-mono text-[#525252]">.js, .py, .c, .cpp, .java</span>)
+                      Must include extension (e.g. <span className="font-mono text-[#525252]">.js, .jsx, .ts, .tsx, .css, .json, .py, .c, .cpp, .java, .txt</span>)
                     </span>
                   )}
                 </div>

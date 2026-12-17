@@ -7,6 +7,11 @@ function valid(value) {
 
 const EXT_TO_LANG = {
   js: 'javascript',
+  jsx: 'react',
+  ts: 'typescript',
+  tsx: 'tsx',
+  css: 'css',
+  json: 'json',
   py: 'python',
   java: 'java',
   c: 'c',
@@ -15,7 +20,35 @@ const EXT_TO_LANG = {
   cxx: 'cpp',
   h: 'c',
   hpp: 'cpp',
+  txt: 'text',
 };
+
+function normalizeSafeFilename(rawName) {
+  if (typeof rawName !== 'string') return { error: 'Filename is required.' };
+  const cleaned = rawName.trim().replace(/\\/g, '/').replace(/^\.\//, '');
+  if (!cleaned || cleaned.startsWith('/') || cleaned.includes('\0') || cleaned.includes(':')) {
+    return { error: 'Invalid file path.' };
+  }
+  const segments = cleaned.split('/');
+  if (segments.some((seg) => !seg || seg === '.' || seg === '..' || seg === 'node_modules')) {
+    return { error: 'Invalid folder or filename segment.' };
+  }
+  const baseName = segments[segments.length - 1];
+  const parts = baseName.split('.');
+  if (parts.length < 2 || !parts[parts.length - 1].trim()) {
+    return {
+      error: 'Please include a valid file extension (e.g. App.jsx, styles.css, script.js, notes.txt).'
+    };
+  }
+  const ext = parts[parts.length - 1].trim().toLowerCase();
+  const allowedExtensions = Object.keys(EXT_TO_LANG);
+  if (!allowedExtensions.includes(ext)) {
+    return {
+      error: `Extension .${ext} is not supported. Supported extensions: ${allowedExtensions.map(e => '.' + e).join(', ')}`
+    };
+  }
+  return { filename: cleaned, ext };
+}
 
 function detectLanguage(filename, explicitLang) {
   if (explicitLang && explicitLang !== 'auto') return explicitLang;
@@ -132,22 +165,9 @@ export async function createFile(req, res, next) {
       return res.status(403).json({ message: 'You are not a member of this room.' });
     }
 
-    const cleanFilename = filename.trim();
-
-    // Validate that filename includes an extension
-    const parts = cleanFilename.split('.');
-    if (parts.length < 2 || !parts[parts.length - 1].trim()) {
-      return res.status(400).json({
-        message: 'Please include a valid file extension (e.g. script.js, index.py).'
-      });
-    }
-
-    const ext = parts[parts.length - 1].trim().toLowerCase();
-    const allowedExtensions = Object.keys(EXT_TO_LANG);
-    if (!allowedExtensions.includes(ext)) {
-      return res.status(400).json({
-        message: `Extension .${ext} is not supported. Supported extensions: ${allowedExtensions.map(e => '.' + e).join(', ')}`
-      });
+    const { filename: cleanFilename, error: nameError } = normalizeSafeFilename(filename);
+    if (nameError) {
+      return res.status(400).json({ message: nameError });
     }
 
     // Check for duplicate filename in same room
@@ -207,24 +227,9 @@ export async function updateFile(req, res, next) {
     const update = { updatedAt: new Date().toISOString() };
 
     if (filename !== undefined) {
-      const cleanFilename = String(filename).trim();
-      if (!cleanFilename) {
-        return res.status(400).json({ message: 'Filename cannot be empty.' });
-      }
-
-      const parts = cleanFilename.split('.');
-      if (parts.length < 2 || !parts[parts.length - 1].trim()) {
-        return res.status(400).json({
-          message: 'Please include a valid file extension (e.g. script.js, index.py , main.java , main.cpp).'
-        });
-      }
-
-      const ext = parts[parts.length - 1].trim().toLowerCase();
-      const allowedExtensions = Object.keys(EXT_TO_LANG);
-      if (!allowedExtensions.includes(ext)) {
-        return res.status(400).json({
-          message: `Extension .${ext} is not supported. Supported extensions: ${allowedExtensions.map(e => '.' + e).join(', ')}`
-        });
+      const { filename: cleanFilename, error: nameError } = normalizeSafeFilename(String(filename));
+      if (nameError) {
+        return res.status(400).json({ message: nameError });
       }
 
       // If renaming, check for conflict

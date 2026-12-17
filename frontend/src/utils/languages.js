@@ -9,6 +9,24 @@ console.log("Hello from JavaScript!");
 `,
   },
   {
+    id: 'react',
+    label: 'React (JSX)',
+    ext: 'jsx',
+    template: `import { useState } from 'react';
+
+export default function App() {
+  const [count, setCount] = useState(0);
+
+  return (
+    <div>
+      <h1>Hello from React!</h1>
+      <p>Count: {count}</p>
+    </div>
+  );
+}
+`,
+  },
+  {
     id: 'python',
     label: 'Python',
     ext: 'py',
@@ -51,6 +69,40 @@ int main() {
 }
 `,
   },
+  {
+    id: 'typescript',
+    label: 'TypeScript',
+    ext: 'ts',
+    template: `// TypeScript
+const greet = (name: string): string => \`Hello, \${name}!\`;
+console.log(greet("CollabCode"));
+`,
+  },
+  {
+    id: 'css',
+    label: 'CSS',
+    ext: 'css',
+    template: `/* Stylesheet */
+body {
+  font-family: system-ui, sans-serif;
+}
+`,
+  },
+  {
+    id: 'json',
+    label: 'JSON',
+    ext: 'json',
+    template: `{
+  "name": "collabcode-react-app"
+}
+`,
+  },
+  {
+    id: 'text',
+    label: 'Plain Text',
+    ext: 'txt',
+    template: '',
+  },
 ];
 
 export function getLanguageOption(monacoId) {
@@ -58,6 +110,7 @@ export function getLanguageOption(monacoId) {
 }
 
 export function getLanguageBoilerplate(langId) {
-  const option = LANGUAGE_OPTIONS.find(({ id }) => id === langId);
+  const normalized = langId === 'tsx' || langId === 'jsx' ? 'react' : langId;
+  const option = LANGUAGE_OPTIONS.find(({ id }) => id === normalized);
   return option?.template || '';
 }
