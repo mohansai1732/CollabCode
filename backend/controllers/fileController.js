@@ -23,7 +23,7 @@ const EXT_TO_LANG = {
   txt: 'text',
 };
 
-function normalizeSafeFilename(rawName) {
+export function normalizeSafeFilename(rawName) {
   if (typeof rawName !== 'string') return { error: 'Filename is required.' };
   const cleaned = rawName.trim().replace(/\\/g, '/').replace(/^\.\//, '');
   if (!cleaned || cleaned.startsWith('/') || cleaned.includes('\0') || cleaned.includes(':')) {

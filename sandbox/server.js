@@ -5,6 +5,7 @@ import express from 'express';
 import cors from 'cors';
 import { executeCode } from './runners/executeCode.js';
 import {
+  getChangedTxtFiles,
   getServerStatus,
   proxyToServer,
   startNodeServer,
@@ -201,12 +202,21 @@ app.post('/server/stop/:serverId', requireSandboxSecret, async (req, res) => {
 });
 
 // Get persistent Node/Express server status & logs
-app.get('/server/status/:serverId', requireSandboxSecret, (req, res) => {
-  const status = getServerStatus(req.params.serverId);
+app.get('/server/status/:serverId', requireSandboxSecret, async (req, res) => {
+  const status = await getServerStatus(req.params.serverId);
   if (!status) {
     return res.status(404).json({ running: false, error: 'Server session not found or expired.' });
   }
   res.status(200).json(status);
+});
+
+// Get changed/created .txt files produced by the running Node/Express server
+app.get('/server/files/:serverId', requireSandboxSecret, async (req, res) => {
+  const files = await getChangedTxtFiles(req.params.serverId);
+  if (files === null) {
+    return res.status(404).json({ error: 'Server session not found or expired.' });
+  }
+  res.status(200).json({ files });
 });
 
 // Proxy HTTP traffic to a running Node/Express server

@@ -624,6 +624,61 @@ export default function EditorWorkspace() {
     applyExecutionResult(data);
   }, [applyExecutionResult]);
 
+  // Sync .txt files created or updated by the running Node/Express server into room sidebar & Yjs
+  const handleFilesSynced = useCallback((payload) => {
+    if (!payload || (payload.roomId && payload.roomId !== roomId) || !Array.isArray(payload.files) || payload.files.length === 0) {
+      return;
+    }
+
+    setFiles((prev) => {
+      const next = [...prev];
+      for (const incoming of payload.files) {
+        if (!incoming?.id) continue;
+        const idx = next.findIndex((f) => f.id === incoming.id || f.filename === incoming.filename);
+        if (idx >= 0) {
+          next[idx] = { ...next[idx], ...incoming };
+        } else {
+          next.push(incoming);
+        }
+      }
+      return next;
+    });
+
+    const folderExpansions = {};
+    for (const incoming of payload.files) {
+      if (incoming?.filename?.includes('/')) {
+        const segs = incoming.filename.split('/');
+        segs.pop();
+        let acc = '';
+        for (const seg of segs) {
+          acc = acc ? `${acc}/${seg}` : seg;
+          folderExpansions[acc] = false;
+        }
+      }
+    }
+    if (Object.keys(folderExpansions).length > 0) {
+      setCollapsedFolders((prev) => ({ ...prev, ...folderExpansions }));
+    }
+
+    if (doc && langs) {
+      doc.transact(() => {
+        for (const incoming of payload.files) {
+          if (!incoming?.id) continue;
+          langs.set(incoming.id, incoming.language || 'text');
+          if (incoming.serverSyncedAt) {
+            langs.set(`__srv_sync_${incoming.id}`, incoming.serverSyncedAt);
+          }
+          const t = doc.getText(incoming.id);
+          const nextContent = typeof incoming.content === 'string' ? incoming.content : '';
+          if (t.toString() !== nextContent) {
+            if (t.length > 0) t.delete(0, t.length);
+            if (nextContent) t.insert(0, nextContent);
+          }
+        }
+      }, 'server-sync');
+    }
+  }, [roomId, doc, langs]);
+
   const { peerCount, messages, sendMessage } = useChatSocket(
     hasAccess && !removedInfo.isRemoved ? roomId : null,
     displayName,
@@ -635,6 +690,7 @@ export default function EditorWorkspace() {
       onCodeOutput: handleRemoteCodeOutput,
       onRequestUpdated: handleRequestUpdated,
       onServerStatus: handleServerStatusEvent,
+      onFilesSynced: handleFilesSynced,
     }
   );
 
@@ -731,14 +787,21 @@ export default function EditorWorkspace() {
         doc.transact(() => {
           fetchedFiles.forEach(file => {
             const t = doc.getText(file.id);
-            if (t.length === 0 && file.content) {
+            const lastSyncedAt = langs.get(`__srv_sync_${file.id}`) || 0;
+            if (file.serverSyncedAt && file.serverSyncedAt > lastSyncedAt) {
+              if (t.toString() !== (file.content || '')) {
+                if (t.length > 0) t.delete(0, t.length);
+                if (file.content) t.insert(0, file.content);
+              }
+              langs.set(`__srv_sync_${file.id}`, file.serverSyncedAt);
+            } else if (t.length === 0 && file.content) {
               t.insert(0, file.content);
             }
             if (!langs.has(file.id)) {
               langs.set(file.id, file.language || detectLangFromFilename(file.filename) || 'javascript');
             }
           });
-        });
+        }, 'server-sync');
 
         hydratedRef.current = true;
         setIsSyncing(false);
@@ -795,7 +858,7 @@ export default function EditorWorkspace() {
 
     const onYTextChange = (event, transaction) => {
       previewDirtyRef.current = true;
-      if (transaction.local) {
+      if (transaction.local && transaction.origin !== 'server-sync') {
         setIsSaving(true);
         if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
         saveTimerRef.current = setTimeout(() => {

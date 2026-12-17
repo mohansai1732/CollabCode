@@ -17,6 +17,8 @@ import {
 export const MAX_SERVER_LIFETIME_MS = 10 * 60 * 1000; // 10 minutes max
 const STARTUP_WAIT_MS = 4500;
 const MAX_LOG_CHARS = 32 * 1024;
+const MAX_SYNC_TXT_FILES = 20;
+const MAX_SYNC_TXT_BYTES = 100 * 1024;
 
 // Active persistent Node/Express servers keyed by serverId
 const activeServers = new Map();
@@ -76,6 +78,7 @@ function waitForPortOpen(port, timeoutMs = STARTUP_WAIT_MS, childProc) {
 async function prepareWorkspaceFiles({ realRunDir, files, entryFile, code }) {
   const safeEntry = normalizeWorkspacePath(entryFile) || 'server.js';
   const rawEntries = new Map();
+  const initialTxtSnapshots = new Map();
 
   if (files && typeof files === 'object' && !Array.isArray(files)) {
     for (const [rawPath, content] of Object.entries(files)) {
@@ -101,10 +104,73 @@ async function prepareWorkspaceFiles({ realRunDir, files, entryFile, code }) {
       await fs.writeFile(absPath, transformed.code, 'utf8');
     } else {
       await fs.writeFile(absPath, fileContent, 'utf8');
+      if (ext === '.txt') {
+        initialTxtSnapshots.set(relPath, fileContent);
+      }
     }
   }
 
-  return safeEntry;
+  return { safeEntry, initialTxtSnapshots };
+}
+
+async function scanTxtFilesRecursive(rootDir, currentDir, relPrefix, depth, out) {
+  if (depth > 6 || out.length >= MAX_SYNC_TXT_FILES) return;
+  let entries;
+  try {
+    entries = await fs.readdir(currentDir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+
+  for (const dirent of entries) {
+    if (out.length >= MAX_SYNC_TXT_FILES) break;
+    const name = dirent.name;
+    if (!name || name.startsWith('.') || name === 'node_modules' || name.startsWith('_collabcode_')) continue;
+    if (dirent.isSymbolicLink()) continue;
+
+    const absPath = path.join(currentDir, name);
+    const relPath = relPrefix ? `${relPrefix}/${name}` : name;
+
+    if (dirent.isDirectory()) {
+      await scanTxtFilesRecursive(rootDir, absPath, relPath, depth + 1, out);
+      continue;
+    }
+
+    if (!dirent.isFile() || path.extname(name).toLowerCase() !== '.txt') continue;
+    const safeRel = normalizeWorkspacePath(relPath);
+    if (!safeRel) continue;
+
+    try {
+      const stat = await fs.lstat(absPath);
+      if (stat.isSymbolicLink() || !stat.isFile()) continue;
+      if (stat.size > MAX_SYNC_TXT_BYTES) continue;
+      const content = await fs.readFile(absPath, 'utf8');
+      out.push({ filename: safeRel, content });
+    } catch {
+      // ignore transient read error while server is writing
+    }
+  }
+}
+
+async function collectChangedTxtFiles(entry) {
+  if (!entry) return [];
+  if (!entry.running) {
+    const pending = entry.pendingFinalTxtFiles || [];
+    entry.pendingFinalTxtFiles = [];
+    return pending;
+  }
+
+  const found = [];
+  await scanTxtFilesRecursive(entry.runDir, entry.runDir, '', 0, found);
+  const changed = [];
+  for (const file of found) {
+    const prev = entry.syncedTxtSnapshots.get(file.filename);
+    if (prev !== file.content) {
+      entry.syncedTxtSnapshots.set(file.filename, file.content);
+      changed.push(file);
+    }
+  }
+  return changed;
 }
 
 function appendLog(entry, text) {
@@ -124,12 +190,20 @@ async function cleanupServerEntry(serverId, reason = 'stopped') {
     entry.ttlTimer = null;
   }
 
-  entry.running = false;
-  entry.stopReason = entry.stopReason || reason;
-
   if (entry.child && entry.child.exitCode === null) {
     terminateProcessTree(entry.child, entry.child.pid);
   }
+
+  // Capture any final .txt file updates before deleting the temp run directory
+  if (entry.running) {
+    const finalChanges = await collectChangedTxtFiles(entry);
+    if (finalChanges.length > 0) {
+      entry.pendingFinalTxtFiles = [...(entry.pendingFinalTxtFiles || []), ...finalChanges];
+    }
+  }
+
+  entry.running = false;
+  entry.stopReason = entry.stopReason || reason;
 
   if (entry.roomId && roomToServerId.get(entry.roomId) === serverId) {
     roomToServerId.delete(entry.roomId);
@@ -192,8 +266,9 @@ export async function startNodeServer({ roomId, entryFile = 'server.js', code, f
 
   const realRunDir = await fs.realpath(runDir);
   let safeEntry;
+  let initialTxtSnapshots;
   try {
-    safeEntry = await prepareWorkspaceFiles({ realRunDir, files, entryFile, code });
+    ({ safeEntry, initialTxtSnapshots } = await prepareWorkspaceFiles({ realRunDir, files, entryFile, code }));
   } catch (compileErr) {
     await fs.rm(runDir, { recursive: true, force: true }).catch(() => {});
     const msg = Array.isArray(compileErr?.errors) && compileErr.errors.length > 0
@@ -268,6 +343,8 @@ export async function startNodeServer({ roomId, entryFile = 'server.js', code, f
     exitCode: null,
     stopReason: null,
     ttlTimer: null,
+    syncedTxtSnapshots: initialTxtSnapshots,
+    pendingFinalTxtFiles: [],
   };
 
   activeServers.set(serverId, entry);
@@ -301,28 +378,41 @@ export async function startNodeServer({ roomId, entryFile = 'server.js', code, f
     };
   }
 
-  return formatStatus(entry);
+  const initialFiles = await collectChangedTxtFiles(entry);
+  return {
+    ...formatStatus(entry),
+    changedTxtFiles: initialFiles,
+  };
 }
 
 export async function stopNodeServer(serverId, reason = 'stopped') {
   const entry = await cleanupServerEntry(serverId, reason);
   if (!entry) {
-    return { found: false, running: false };
+    return { found: false, running: false, changedTxtFiles: [] };
   }
+  const changedTxtFiles = entry.pendingFinalTxtFiles || [];
+  entry.pendingFinalTxtFiles = [];
   const status = formatStatus(entry);
   activeServers.delete(serverId);
-  return { found: true, ...status };
+  return { found: true, ...status, changedTxtFiles };
 }
 
-export function getServerStatus(serverId) {
+export async function getServerStatus(serverId) {
   const entry = activeServers.get(serverId);
   if (!entry) return null;
+  const changedTxtFiles = await collectChangedTxtFiles(entry);
   const status = formatStatus(entry);
   if (!entry.running) {
     // Allow one status read after crash/expiry, then prune
     activeServers.delete(serverId);
   }
-  return status;
+  return { ...status, changedTxtFiles };
+}
+
+export async function getChangedTxtFiles(serverId) {
+  const entry = activeServers.get(serverId);
+  if (!entry) return null;
+  return collectChangedTxtFiles(entry);
 }
 
 export async function stopAllServers() {

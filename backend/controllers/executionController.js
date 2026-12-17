@@ -2,11 +2,14 @@ import crypto from 'crypto';
 import axios from 'axios';
 import { db } from '../config/firebaseAdmin.js';
 import { isMember } from './roomController.js';
+import { normalizeSafeFilename } from './fileController.js';
 import { getIO } from '../sockets/socketManager.js';
 
 // Active persistent sandbox servers keyed by roomId and live iframe proxyToken
 const roomServerSessions = new Map();
 const tokenToSession = new Map();
+const roomFileSyncQueue = new Map();
+const MAX_ROOM_FILES = 50;
 
 function getSandboxConfig(res) {
   const sandboxBaseUrl = (process.env.SANDBOX_SERVICE_URL || '').replace(/\/+$/, '');
@@ -118,7 +121,109 @@ function clearRoomServerSession(roomId, stopReason = 'stopped') {
   return { ...serializeServerSession(existing, { running: false, stopReason }) };
 }
 
-async function forwardProxyHttp({ sandboxBaseUrl, serverId, targetPath, req, res }) {
+function enqueueRoomSync(roomId, taskFn) {
+  const prev = roomFileSyncQueue.get(roomId) || Promise.resolve();
+  const next = prev.then(taskFn, taskFn).finally(() => {
+    if (roomFileSyncQueue.get(roomId) === next) {
+      roomFileSyncQueue.delete(roomId);
+    }
+  });
+  roomFileSyncQueue.set(roomId, next);
+  return next;
+}
+
+async function syncChangedTxtFilesToRoom(roomId, changedTxtFiles) {
+  if (!roomId || !Array.isArray(changedTxtFiles) || changedTxtFiles.length === 0) {
+    return [];
+  }
+
+  return enqueueRoomSync(roomId, async () => {
+    const snapshot = await db.collection('files').where('roomId', '==', roomId).get();
+    const byFilename = new Map();
+    snapshot.docs.forEach((docSnap) => {
+      const data = docSnap.data();
+      if (data?.filename) {
+        byFilename.set(data.filename, { id: docSnap.id, ref: docSnap.ref, data });
+      }
+    });
+
+    let totalFiles = snapshot.size;
+    const synced = [];
+
+    for (const item of changedTxtFiles) {
+      if (!item || typeof item.filename !== 'string' || typeof item.content !== 'string') continue;
+      const { filename: cleanFilename, ext, error: nameError } = normalizeSafeFilename(item.filename);
+      if (nameError || ext !== 'txt') continue;
+
+      const existing = byFilename.get(cleanFilename);
+      const nowIso = new Date().toISOString();
+      const serverSyncedAt = Date.now();
+
+      if (existing) {
+        if ((existing.data?.content ?? '') === item.content) continue;
+        await existing.ref.update({
+          content: item.content,
+          updatedAt: nowIso,
+          serverSyncedAt,
+        });
+        const updatedRecord = {
+          id: existing.id,
+          ...existing.data,
+          content: item.content,
+          updatedAt: nowIso,
+          serverSyncedAt,
+        };
+        existing.data = updatedRecord;
+        synced.push(updatedRecord);
+      } else {
+        if (totalFiles >= MAX_ROOM_FILES) continue;
+        const ref = db.collection('files').doc();
+        const newFile = {
+          roomId,
+          filename: cleanFilename,
+          language: 'text',
+          content: item.content,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+          serverSyncedAt,
+        };
+        await ref.set(newFile);
+        const createdRecord = { id: ref.id, ...newFile };
+        byFilename.set(cleanFilename, { id: ref.id, ref, data: createdRecord });
+        totalFiles += 1;
+        synced.push(createdRecord);
+      }
+    }
+
+    if (synced.length > 0) {
+      const io = getIO();
+      if (io) {
+        io.to(`app:${roomId}`).emit('room:files-synced', { roomId, files: synced });
+      }
+    }
+
+    return synced;
+  });
+}
+
+async function fetchAndSyncServerTxtFiles({ sandboxBaseUrl, headers: sandboxHeaders, serverId, roomId }) {
+  if (!roomId || !serverId || !sandboxBaseUrl) return [];
+  try {
+    const res = await axios.get(`${sandboxBaseUrl}/server/files/${serverId}`, {
+      timeout: 5000,
+      headers: sandboxHeaders,
+    });
+    const files = res.data?.files;
+    if (Array.isArray(files) && files.length > 0) {
+      return await syncChangedTxtFilesToRoom(roomId, files);
+    }
+  } catch {
+    // Non-fatal: periodic status poll / stop will still sync remaining changes
+  }
+  return [];
+}
+
+async function forwardProxyHttp({ sandboxBaseUrl, sandboxHeaders, serverId, roomId, targetPath, req, res }) {
   const queryStart = req.originalUrl.indexOf('?');
   const search = queryStart !== -1 ? req.originalUrl.slice(queryStart) : '';
   const cleanTarget = targetPath.startsWith('/') ? targetPath : `/${targetPath}`;
@@ -154,6 +259,15 @@ async function forwardProxyHttp({ sandboxBaseUrl, serverId, targetPath, req, res
     validateStatus: () => true,
     timeout: 20000,
   });
+
+  if (roomId && !['GET', 'HEAD', 'OPTIONS'].includes(String(req.method || '').toUpperCase())) {
+    await fetchAndSyncServerTxtFiles({
+      sandboxBaseUrl,
+      headers: sandboxHeaders || headers,
+      serverId,
+      roomId,
+    });
+  }
 
   res.status(response.status);
   for (const [k, v] of Object.entries(response.headers || {})) {
@@ -275,15 +389,20 @@ export async function startServer(req, res, next) {
       return res.status(200).json(data);
     }
 
+    const { changedTxtFiles, ...serverData } = data;
+    if (Array.isArray(changedTxtFiles) && changedTxtFiles.length > 0) {
+      await syncChangedTxtFilesToRoom(roomId, changedTxtFiles);
+    }
+
     const proxyToken = crypto.randomBytes(24).toString('hex');
     const session = {
-      serverId: data.serverId,
+      serverId: serverData.serverId,
       roomId,
       proxyToken,
-      entryFile: data.entryFile || entryFile,
+      entryFile: serverData.entryFile || entryFile,
       startedBy: req.userId,
-      startedAt: data.startedAt || Date.now(),
-      expiresAt: data.expiresAt || (Date.now() + 10 * 60 * 1000),
+      startedAt: serverData.startedAt || Date.now(),
+      expiresAt: serverData.expiresAt || (Date.now() + 10 * 60 * 1000),
       ttlTimer: null,
     };
 
@@ -298,8 +417,8 @@ export async function startServer(req, res, next) {
 
     const payload = serializeServerSession(session, {
       running: true,
-      logs: data.logs || '',
-      maxLifetimeMs: data.maxLifetimeMs || 10 * 60 * 1000,
+      logs: serverData.logs || '',
+      maxLifetimeMs: serverData.maxLifetimeMs || 10 * 60 * 1000,
     });
     emitRoomServerStatus(roomId, payload);
 
@@ -328,7 +447,10 @@ export async function stopServer(req, res, next) {
     if (!cfg) return;
 
     try {
-      await axios.post(`${cfg.sandboxBaseUrl}/server/stop/${targetServerId}`, {}, { timeout: 10000, headers: cfg.headers });
+      const stopRes = await axios.post(`${cfg.sandboxBaseUrl}/server/stop/${targetServerId}`, {}, { timeout: 10000, headers: cfg.headers });
+      if (Array.isArray(stopRes.data?.changedTxtFiles) && stopRes.data.changedTxtFiles.length > 0) {
+        await syncChangedTxtFilesToRoom(roomId, stopRes.data.changedTxtFiles);
+      }
     } catch {
       // treat missing/already stopped server cleanly
     }
@@ -371,7 +493,10 @@ export async function getActiveServer(req, res, next) {
         timeout: 10000,
         headers: cfg.headers,
       });
-      const liveData = statusRes.data;
+      const { changedTxtFiles, ...liveData } = statusRes.data || {};
+      if (Array.isArray(changedTxtFiles) && changedTxtFiles.length > 0) {
+        await syncChangedTxtFilesToRoom(roomId, changedTxtFiles);
+      }
       if (!liveData?.running) {
         const cleared = clearRoomServerSession(roomId, liveData?.stopReason || 'stopped');
         if (cleared) emitRoomServerStatus(roomId, { ...cleared, logs: liveData?.logs || '' });
@@ -407,7 +532,9 @@ export async function proxyAuthenticatedServerRequest(req, res, next) {
     const targetPath = '/' + (req.params[0] || '');
     return await forwardProxyHttp({
       sandboxBaseUrl: cfg.sandboxBaseUrl,
+      sandboxHeaders: cfg.headers,
       serverId: session.serverId,
+      roomId,
       targetPath,
       req,
       res,
@@ -438,7 +565,9 @@ export async function liveServerProxy(req, res, next) {
     const targetPath = '/' + (req.params[0] || '');
     return await forwardProxyHttp({
       sandboxBaseUrl: cfg.sandboxBaseUrl,
+      sandboxHeaders: cfg.headers,
       serverId: session.serverId,
+      roomId: session.roomId,
       targetPath,
       req,
       res,
