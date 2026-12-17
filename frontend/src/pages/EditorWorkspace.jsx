@@ -3,7 +3,7 @@ import * as Y from 'yjs';
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useUser, useClerk } from '@clerk/clerk-react';
-import { Link, useParams } from 'react-router-dom';
+import { Link, useNavigate, useParams } from 'react-router-dom';
 import { MonacoBinding } from '../y-monaco-local.js';
 import {
   Play,
@@ -25,7 +25,7 @@ import {
   Server,
   Square,
   Globe,
-  RefreshCw
+  Eye
 } from 'lucide-react';
 import { Panel, PanelGroup, PanelResizeHandle } from 'react-resizable-panels';
 import { useYjsRoom } from '@/hooks/useYjsRoom';
@@ -33,10 +33,19 @@ import { useChatSocket } from '@/hooks/useChatSocket';
 import { useVisibilityPolling } from '@/hooks/useVisibilityPolling';
 import { getLanguageOption, LANGUAGE_OPTIONS, getLanguageBoilerplate } from '@/utils/languages';
 import {
+  detectLangFromFilename,
+  findReactEntryFile,
+  formatCountdown,
+  NON_EXECUTABLE_LANGS,
+  REACT_ENTRY_CANDIDATES,
+  readCachedPreview,
+  SERVER_ENTRY_CANDIDATES,
+  writeCachedPreview,
+} from '@/utils/previewHelpers';
+import {
   executeCode,
   fetchActiveServer,
   requestRunningServer,
-  resolveLiveServerUrl,
   startServer,
   stopServer,
 } from '@/services/executionApi';
@@ -64,71 +73,8 @@ import {
 
 const COLORS = ['#262626', '#525252', '#16a34a', '#d97706', '#dc2626'];
 
-// Supported IDE extensions mapped to languages
-const EXT_TO_LANG = {
-  js: 'javascript',
-  jsx: 'react',
-  ts: 'typescript',
-  tsx: 'tsx',
-  css: 'css',
-  json: 'json',
-  py: 'python',
-  c: 'c',
-  cpp: 'cpp',
-  cc: 'cpp',
-  cxx: 'cpp',
-  java: 'java',
-  txt: 'text',
-};
-
-const NON_EXECUTABLE_LANGS = new Set(['text', 'css', 'json']);
-const REACT_ENTRY_CANDIDATES = ['app.jsx', 'app.tsx', 'main.jsx', 'main.tsx', 'index.jsx', 'index.tsx'];
-const SERVER_ENTRY_CANDIDATES = ['server.js', 'server.ts', 'app.js', 'app.ts', 'index.js', 'index.ts'];
-
 function isServerEntryCode(code) {
   return /\.\s*listen\s*\(|createServer\s*\(/.test(code || '');
-}
-
-function formatCountdown(totalSec) {
-  const sec = Math.max(0, Math.floor(totalSec || 0));
-  const mins = String(Math.floor(sec / 60)).padStart(2, '0');
-  const rem = String(sec % 60).padStart(2, '0');
-  return `${mins}:${rem}`;
-}
-
-function injectServerBridgeIntoPreview(html, liveServerUrl) {
-  if (!html || !liveServerUrl) return html;
-  const bridgeScript = `<script>
-(function () {
-  var base = ${JSON.stringify(liveServerUrl.replace(/\/+$/, ''))};
-  window.__COLLABCODE_SERVER_URL__ = base;
-  var origFetch = window.fetch;
-  if (typeof origFetch === 'function') {
-    window.fetch = function (input, init) {
-      try {
-        var url = typeof input === 'string' ? input : (input && input.url);
-        if (url && !url.startsWith(base)) {
-          var rewritten = null;
-          if (url.startsWith('/')) {
-            rewritten = base + url;
-          } else {
-            var m = url.match(/^https?:\\/\\/(?:localhost|127\\.0\\.0\\.1)(?::\\d+)?(\\/.*)?$/i);
-            if (m) rewritten = base + (m[1] || '/');
-          }
-          if (rewritten) {
-            input = typeof input === 'string' ? rewritten : new Request(rewritten, input);
-          }
-        }
-      } catch (e) {}
-      return origFetch.call(this, input, init);
-    };
-  }
-})();
-</script>`;
-  if (html.includes('<div id="root"></div>')) {
-    return html.replace('<div id="root"></div>', `<div id="root"></div>\n  ${bridgeScript}`);
-  }
-  return html.replace('</body>', `${bridgeScript}\n</body>`);
 }
 
 function buildFileTree(fileList) {
@@ -185,21 +131,11 @@ function getMonacoLanguage(lang, filename) {
   return map[lang] || 'javascript';
 }
 
-function detectLangFromFilename(name) {
-  if (!name) return null;
-  const base = name.replace(/\\/g, '/').split('/').pop();
-  const parts = base.split('.');
-  if (parts.length > 1) {
-    const ext = parts.pop().toLowerCase();
-    if (EXT_TO_LANG[ext]) return EXT_TO_LANG[ext];
-  }
-  return null;
-}
-
 export default function EditorWorkspace() {
   const { user, isLoaded } = useUser();
   const { signOut } = useClerk();
   const { roomId } = useParams();
+  const navigate = useNavigate();
 
   // 1. Auth Guard: Redirect to landing if not logged in
   useEffect(() => {
@@ -236,10 +172,8 @@ export default function EditorWorkspace() {
   // Workspace, editor & chat states
   const [output, setOutput] = useState('');
   const [outputErr, setOutputErr] = useState('');
-  const [previewHtml, setPreviewHtml] = useState('');
-  const [previewRunKey, setPreviewRunKey] = useState(0);
-  const [previewMode, setPreviewMode] = useState('react'); // 'react' | 'server'
-  const [previewExpanded, setPreviewExpanded] = useState(false);
+  const [previewHtml, setPreviewHtml] = useState(() => readCachedPreview(roomId)?.previewHtml || '');
+  const [serverExpanded, setServerExpanded] = useState(false);
   const [serverState, setServerState] = useState(null);
   const [serverLoading, setServerLoading] = useState(false);
   const [serverRemainingSec, setServerRemainingSec] = useState(0);
@@ -248,8 +182,6 @@ export default function EditorWorkspace() {
   const [serverReqBody, setServerReqBody] = useState('');
   const [serverResp, setServerResp] = useState(null);
   const [serverTesting, setServerTesting] = useState(false);
-  const [serverPreviewPath, setServerPreviewPath] = useState('/');
-  const [serverPreviewKey, setServerPreviewKey] = useState(0);
   const [collapsedFolders, setCollapsedFolders] = useState({});
   const [stdin, setStdin] = useState('');
   const [activeTab, setActiveTab] = useState('output');
@@ -275,6 +207,8 @@ export default function EditorWorkspace() {
     return detectLangFromFilename(activeFile?.filename);
   }, [activeFile?.filename]);
 
+  const hasReactProjectFile = useMemo(() => Boolean(findReactEntryFile(files)), [files]);
+
   // Component Refs
   const editorRef = useRef(null);
   const monacoNsRef = useRef(null);
@@ -290,7 +224,8 @@ export default function EditorWorkspace() {
   const accessPollInFlightRef = useRef(false);
   const requestsInFlightRef = useRef(false);
   const requestRefreshTimerRef = useRef(null);
-  const previewIframeRef = useRef(null);
+  const previewDirtyRef = useRef(false);
+  const lastPreviewEntryRef = useRef(readCachedPreview(roomId)?.entryFile || '');
 
   // Track chat scroll position
   const handleChatScroll = useCallback((e) => {
@@ -633,7 +568,7 @@ export default function EditorWorkspace() {
     return COLORS[Math.abs(hash) % COLORS.length];
   }, [displayName]);
 
-  const applyExecutionResult = useCallback((data) => {
+  const applyExecutionResult = useCallback((data, entryFilename = '') => {
     if (!data) return;
     if (data.compileError) {
       setActiveTab('output');
@@ -643,10 +578,16 @@ export default function EditorWorkspace() {
     }
 
     if (data.isReactPreview && data.previewHtml) {
+      const resolvedEntry = entryFilename || lastPreviewEntryRef.current || '';
+      if (resolvedEntry) lastPreviewEntryRef.current = resolvedEntry;
+      previewDirtyRef.current = false;
       setPreviewHtml(data.previewHtml);
-      setPreviewMode('react');
-      setPreviewRunKey((k) => k + 1);
-      setActiveTab('preview');
+      writeCachedPreview(roomId, {
+        previewHtml: data.previewHtml,
+        ...(resolvedEntry ? { entryFile: resolvedEntry } : {}),
+        previewMode: 'react',
+      });
+      setActiveTab('output');
       setOutput(data.stdout || 'React app bundled cleanly.');
       setOutputErr('');
       return;
@@ -658,24 +599,7 @@ export default function EditorWorkspace() {
       : '';
     setOutput((data.stdout || '') + (data.stdout ? '' : 'Program finished with no output.') + timeInfo);
     setOutputErr(data.stderr || '');
-  }, []);
-
-  // Forward console/error messages from the sandboxed React preview iframe
-  useEffect(() => {
-    const onPreviewMessage = (event) => {
-      if (!previewIframeRef.current || event.source !== previewIframeRef.current.contentWindow) return;
-      const msg = event.data;
-      if (!msg || msg.source !== 'collabcode-preview') return;
-      const line = msg.level === 'warn' ? `[warn] ${msg.text}` : msg.text;
-      if (msg.level === 'error') {
-        setOutputErr((prev) => (prev ? `${prev}\n${line}` : line));
-      } else {
-        setOutput((prev) => (prev ? `${prev}\n${line}` : line));
-      }
-    };
-    window.addEventListener('message', onPreviewMessage);
-    return () => window.removeEventListener('message', onPreviewMessage);
-  }, []);
+  }, [roomId]);
 
   const handleServerStatusEvent = useCallback((data) => {
     if (!data) return;
@@ -759,16 +683,6 @@ export default function EditorWorkspace() {
     const timer = setInterval(tick, 1000);
     return () => clearInterval(timer);
   }, [serverState?.running, serverState?.expiresAt]);
-
-  const liveServerUrl = useMemo(() => {
-    if (!serverState?.running || !serverState?.livePath) return '';
-    return resolveLiveServerUrl(serverState.livePath);
-  }, [serverState?.running, serverState?.livePath]);
-
-  const effectivePreviewHtml = useMemo(
-    () => injectServerBridgeIntoPreview(previewHtml, liveServerUrl),
-    [previewHtml, liveServerUrl]
-  );
 
   // Auto-scroll chat to bottom when messages update
   useEffect(() => {
@@ -880,6 +794,7 @@ export default function EditorWorkspace() {
     );
 
     const onYTextChange = (event, transaction) => {
+      previewDirtyRef.current = true;
       if (transaction.local) {
         setIsSaving(true);
         if (saveTimerRef.current) clearTimeout(saveTimerRef.current);
@@ -1303,13 +1218,70 @@ export default function EditorWorkspace() {
   const handleOpenServerPreview = (routePath) => {
     const clean = (routePath || serverReqPath || '/').trim() || '/';
     const normalized = clean.startsWith('/') ? clean : `/${clean}`;
-    setServerPreviewPath(normalized);
-    setPreviewMode('server');
-    setServerPreviewKey((k) => k + 1);
-    setActiveTab('preview');
+    writeCachedPreview(roomId, {
+      serverPreviewPath: normalized,
+      previewMode: 'server',
+    });
+    navigate(`/preview/${roomId}?mode=server`, {
+      state: {
+        previewHtml,
+        entryFile: lastPreviewEntryRef.current,
+        previewMode: 'server',
+        serverPreviewPath: normalized,
+      },
+    });
   };
 
-  const handleRun = async () => {
+  const handleOpenPreviewPage = async () => {
+    if (!roomId) return;
+
+    if (activeFile && editorRef.current) {
+      const latest = editorRef.current.getValue();
+      if (saveTimerRef.current) {
+        clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+      updateFile(activeFile.id, roomId, { content: latest }).catch(() => {});
+    }
+
+    const activeIsReactContext =
+      activeLanguage === 'react' ||
+      activeLanguage === 'tsx' ||
+      activeLanguage === 'css' ||
+      activeLanguage === 'json';
+
+    if (hasReactProjectFile && (previewDirtyRef.current || !previewHtml) && (activeIsReactContext || !serverState?.running)) {
+      await handleRun({ openPreview: true });
+      return;
+    }
+
+    if (previewHtml) {
+      writeCachedPreview(roomId, {
+        previewHtml,
+        entryFile: lastPreviewEntryRef.current,
+        previewMode: 'react',
+      });
+      navigate(`/preview/${roomId}`, {
+        state: {
+          previewHtml,
+          entryFile: lastPreviewEntryRef.current,
+          previewMode: 'react',
+        },
+      });
+      return;
+    }
+
+    if (serverState?.running) {
+      handleOpenServerPreview('/');
+      return;
+    }
+
+    if (hasReactProjectFile) {
+      await handleRun({ openPreview: true });
+    }
+  };
+
+  const handleRun = async ({ openPreview = false } = {}) => {
     try {
       setRunning(true);
       setActiveTab('output');
@@ -1333,13 +1305,8 @@ export default function EditorWorkspace() {
       let targetFile = activeFile;
       let targetLang = activeLanguage;
 
-      if (activeLanguage === 'css' || activeLanguage === 'json') {
-        const candidate =
-          files.find((f) => REACT_ENTRY_CANDIDATES.includes((f.filename || '').split('/').pop().toLowerCase())) ||
-          files.find((f) => {
-            const lang = detectLangFromFilename(f.filename);
-            return lang === 'react' || lang === 'tsx';
-          });
+      if (activeLanguage === 'css' || activeLanguage === 'json' || (openPreview && activeLanguage !== 'react' && activeLanguage !== 'tsx')) {
+        const candidate = findReactEntryFile(files);
         if (!candidate) {
           setOutput('');
           setOutputErr('Open a code or React (.jsx/.tsx) file to run.');
@@ -1377,7 +1344,17 @@ export default function EditorWorkspace() {
         broadcast: true,
       });
 
-      applyExecutionResult(response);
+      applyExecutionResult(response, targetFile.filename);
+
+      if (openPreview && response?.isReactPreview && response?.previewHtml) {
+        navigate(`/preview/${roomId}`, {
+          state: {
+            previewHtml: response.previewHtml,
+            entryFile: targetFile.filename,
+            previewMode: 'react',
+          },
+        });
+      }
     } catch (e) {
       console.error('Run error:', e);
       const errMsg = e.response?.data?.message || e.response?.data?.error || e.message || 'Execution failed';
@@ -1682,9 +1659,23 @@ export default function EditorWorkspace() {
             </Button>
           )}
 
+          {(hasReactProjectFile || previewHtml || serverState?.running) && (
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={handleOpenPreviewPage}
+              disabled={running || serverLoading}
+              title="Open full-page preview in CollabCode"
+              className="gap-1.5 bg-[#ffffff] text-[#262626] border-[#d4d4d8] hover:bg-[#e7e7ec]"
+            >
+              <Eye className="w-3.5 h-3.5" />
+              Preview
+            </Button>
+          )}
+
           <Button
             size="sm"
-            onClick={handleRun}
+            onClick={() => handleRun()}
             disabled={running || serverLoading || activeLanguage === 'text'}
             title={activeLanguage === 'text' ? 'Plain text (.txt) files cannot be executed' : 'Run code'}
             className="gap-2 bg-[#16a34a] hover:bg-[#15803d] text-white border-none shadow-sm disabled:opacity-50 disabled:cursor-not-allowed"
@@ -2003,8 +1994,8 @@ export default function EditorWorkspace() {
         )}
       </PanelGroup>
 
-      {/* Footer: Terminal / Input / Preview / Express Server Tabs */}
-      <div className={`${previewExpanded && (activeTab === 'preview' || activeTab === 'server') ? 'h-96' : 'h-60'} bg-[#f7f7f8] border-t border-[#dfdfe4] flex flex-col transition-all duration-150`}>
+      {/* Footer: Terminal / Input / Express Server Tabs */}
+      <div className={`${serverExpanded && activeTab === 'server' ? 'h-96' : 'h-60'} bg-[#f7f7f8] border-t border-[#dfdfe4] flex flex-col transition-all duration-150`}>
         {/* Tab Bar */}
         <div className="flex items-center px-4 bg-[#ececef] border-b border-[#dcdce0]">
           <button
@@ -2025,20 +2016,6 @@ export default function EditorWorkspace() {
           >
             Terminal Output
           </button>
-          {(previewHtml || serverState?.running || activeLanguage === 'react' || activeLanguage === 'tsx') && (
-            <button
-              onClick={() => {
-                if (!previewHtml && serverState?.running) setPreviewMode('server');
-                setActiveTab('preview');
-              }}
-              className={`px-4 py-2 text-xs font-semibold uppercase tracking-wider border-b-2 transition-colors cursor-pointer ${activeTab === 'preview'
-                ? 'border-[#262626] text-[#262626] bg-[#ffffff]'
-                : 'border-transparent text-[#6e6e73] hover:text-[#262626] hover:bg-[#f4f4f6]'
-                }`}
-            >
-              Preview
-            </button>
-          )}
           {(serverState || activeLanguage === 'javascript' || activeLanguage === 'typescript') && (
             <button
               onClick={() => setActiveTab('server')}
@@ -2053,13 +2030,13 @@ export default function EditorWorkspace() {
           )}
 
           <div className="ml-auto flex items-center gap-3">
-            {(activeTab === 'preview' || activeTab === 'server') && (
+            {activeTab === 'server' && (
               <button
                 type="button"
-                onClick={() => setPreviewExpanded((v) => !v)}
+                onClick={() => setServerExpanded((v) => !v)}
                 className="text-[11px] font-medium text-[#525252] hover:text-[#262626] px-2 py-0.5 rounded border border-[#d4d4d8] bg-[#ffffff] cursor-pointer"
               >
-                {previewExpanded ? 'Collapse' : 'Expand'}
+                {serverExpanded ? 'Collapse' : 'Expand'}
               </button>
             )}
             <span className="text-[#6e6e73] text-[10px] uppercase font-mono">{activeFile?.filename || 'No File'}</span>
@@ -2079,85 +2056,22 @@ export default function EditorWorkspace() {
             />
           )}
           {activeTab === 'output' && (
-            <div className="absolute inset-0 w-full h-full overflow-y-auto p-4 bg-[#f7f7f8] font-mono text-sm custom-scrollbar">
+            <div className="absolute inset-0 w-full h-full overflow-y-auto p-4 bg-[#f7f7f8] font-mono text-sm custom-scrollbar flex flex-col gap-3">
               {outputErr && <pre className="text-[#dc2626] whitespace-pre-wrap">{outputErr}</pre>}
               {output && <pre className="text-[#262626] whitespace-pre-wrap">{output}</pre>}
+              {previewHtml && !outputErr && (activeLanguage === 'react' || activeLanguage === 'tsx' || hasReactProjectFile) && (
+                <div>
+                  <button
+                    type="button"
+                    onClick={handleOpenPreviewPage}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#262626] hover:bg-[#3f3f46] text-white text-xs font-sans font-medium cursor-pointer"
+                  >
+                    <Eye className="w-3.5 h-3.5" />
+                    Open Preview Page
+                  </button>
+                </div>
+              )}
               {!output && !outputErr && <p className="text-[#9a9aa0] italic">Ready to run code...</p>}
-            </div>
-          )}
-          {activeTab === 'preview' && (
-            <div className="absolute inset-0 w-full h-full flex flex-col bg-[#ffffff]">
-              <div className="flex items-center gap-2 px-3 py-1.5 bg-[#f7f7f8] border-b border-[#e2e2e6] text-xs">
-                {previewHtml && (
-                  <button
-                    type="button"
-                    onClick={() => setPreviewMode('react')}
-                    className={`px-2 py-0.5 rounded font-medium cursor-pointer ${previewMode === 'react' ? 'bg-[#262626] text-white' : 'bg-[#ffffff] text-[#525252] border border-[#d4d4d8]'}`}
-                  >
-                    React App
-                  </button>
-                )}
-                {serverState?.running && (
-                  <button
-                    type="button"
-                    onClick={() => setPreviewMode('server')}
-                    className={`px-2 py-0.5 rounded font-medium cursor-pointer ${previewMode === 'server' ? 'bg-[#262626] text-white' : 'bg-[#ffffff] text-[#525252] border border-[#d4d4d8]'}`}
-                  >
-                    Express Route
-                  </button>
-                )}
-                {previewMode === 'server' && liveServerUrl && (
-                  <div className="flex items-center gap-1.5 flex-1 ml-2">
-                    <Globe className="w-3.5 h-3.5 text-[#737373]" />
-                    <input
-                      type="text"
-                      value={serverPreviewPath}
-                      onChange={(e) => setServerPreviewPath(e.target.value)}
-                      onKeyDown={(e) => e.key === 'Enter' && setServerPreviewKey((k) => k + 1)}
-                      placeholder="/"
-                      className="flex-1 bg-[#ffffff] border border-[#d4d4d8] rounded px-2 py-0.5 font-mono text-xs text-[#262626] outline-none"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setServerPreviewKey((k) => k + 1)}
-                      className="px-2 py-0.5 rounded bg-[#ffffff] border border-[#d4d4d8] hover:bg-[#f4f4f6] text-[#262626] cursor-pointer flex items-center gap-1"
-                    >
-                      <RefreshCw className="w-3 h-3" />
-                      Load
-                    </button>
-                  </div>
-                )}
-                {previewMode === 'react' && liveServerUrl && (
-                  <span className="ml-auto text-[11px] text-[#166534] font-mono">
-                    Connected to {serverState.entryFile} ({formatCountdown(serverRemainingSec)})
-                  </span>
-                )}
-              </div>
-
-              <div className="flex-1 relative bg-[#ffffff]">
-                {previewMode === 'server' && liveServerUrl ? (
-                  <iframe
-                    key={`srv-${serverPreviewKey}-${liveServerUrl}`}
-                    title="Express Server Preview"
-                    sandbox="allow-scripts allow-forms"
-                    src={`${liveServerUrl}${serverPreviewPath.startsWith('/') ? serverPreviewPath : `/${serverPreviewPath}`}`}
-                    className="w-full h-full border-0 bg-[#ffffff]"
-                  />
-                ) : effectivePreviewHtml ? (
-                  <iframe
-                    ref={previewIframeRef}
-                    key={`react-${previewRunKey}-${liveServerUrl}`}
-                    title="React Live Preview"
-                    sandbox="allow-scripts"
-                    srcDoc={effectivePreviewHtml}
-                    className="w-full h-full border-0 bg-[#ffffff]"
-                  />
-                ) : (
-                  <div className="w-full h-full flex items-center justify-center text-sm text-[#9a9aa0] italic">
-                    Click Run to build and preview your React or Express app...
-                  </div>
-                )}
-              </div>
             </div>
           )}
           {activeTab === 'server' && (

@@ -46,9 +46,9 @@ function buildReactPreviewHtml(bundleJs, bundleCss) {
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <style>
     *, *::before, *::after { box-sizing: border-box; }
-    html, body, #root { margin: 0; padding: 0; min-height: 100%; font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: #18181b; background: #ffffff; }
-    body { padding: 12px; }
-    #collabcode-runtime-error { display: none; margin: 12px 0; padding: 12px; border-radius: 8px; border: 1px solid #fecaca; background: #fef2f2; color: #dc2626; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; white-space: pre-wrap; }
+    html, body { margin: 0; padding: 0; height: 100%; font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: #18181b; background: #ffffff; }
+    #root { min-height: 100%; }
+    #collabcode-runtime-error { display: none; margin: 12px; padding: 12px; border-radius: 8px; border: 1px solid #fecaca; background: #fef2f2; color: #dc2626; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; white-space: pre-wrap; }
   </style>
   ${safeCss ? `<style>${safeCss}</style>` : ''}
 </head>

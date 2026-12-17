@@ -5,6 +5,7 @@ import { useAuth } from '@clerk/clerk-react';
 import LandingPage from '@/pages/LandingPage';
 import DashboardPage from '@/pages/DashboardPage';
 import EditorWorkspace from '@/pages/EditorWorkspace';
+import PreviewPage from '@/pages/PreviewPage';
 import JoinRoomPage from '@/pages/JoinRoomPage';
 import AuthPage from '@/pages/AuthPage';
 
@@ -46,6 +47,7 @@ export default function App() {
             <Route element={<ProtectedRoute />}>
               <Route path="/dashboard" element={<DashboardPage />} />
               <Route path="/editor/:roomId" element={<EditorWorkspace />} />
+              <Route path="/preview/:roomId" element={<PreviewPage />} />
               <Route path="/join/:roomId" element={<JoinRoomPage />} />
             </Route>
 
