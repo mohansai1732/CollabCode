@@ -56,25 +56,37 @@ export function formatCountdown(totalSec) {
 }
 
 export function injectServerBridgeIntoPreview(html, liveServerUrl) {
-  if (!html || !liveServerUrl) return html;
+  if (!html) return html;
+  const base = (liveServerUrl || '').replace(/\/+$/, '');
   const bridgeScript = `<script>
 (function () {
-  var base = ${JSON.stringify(liveServerUrl.replace(/\/+$/, ''))};
+  var base = ${JSON.stringify(base)};
   window.__COLLABCODE_SERVER_URL__ = base;
   var origFetch = window.fetch;
   if (typeof origFetch === 'function') {
     window.fetch = function (input, init) {
       try {
         var url = typeof input === 'string' ? input : (input && input.url);
-        if (url && !url.startsWith(base)) {
-          var rewritten = null;
+        if (url && (!base || !url.startsWith(base))) {
+          var apiPath = null;
           if (url.startsWith('/')) {
-            rewritten = base + url;
+            apiPath = url;
           } else {
             var m = url.match(/^https?:\\/\\/(?:localhost|127\\.0\\.0\\.1)(?::\\d+)?(\\/.*)?$/i);
-            if (m) rewritten = base + (m[1] || '/');
+            if (m) apiPath = m[1] || '/';
           }
-          if (rewritten) {
+          if (apiPath) {
+            if (!base) {
+              var msg = 'No Express server is running in this room. Open server.js and click Run Server first.';
+              console.error(msg);
+              return Promise.resolve(
+                new Response(JSON.stringify({ error: msg }), {
+                  status: 503,
+                  headers: { 'Content-Type': 'application/json' },
+                })
+              );
+            }
+            var rewritten = base + apiPath;
             input = typeof input === 'string' ? rewritten : new Request(rewritten, input);
           }
         }

@@ -50,8 +50,12 @@ export default function PreviewPage() {
     if (modeParam === 'server' || modeParam === 'react') return modeParam;
     return navState.previewMode || initialCache?.previewMode || 'react';
   });
-  const [serverState, setServerState] = useState(null);
-  const [serverRemainingSec, setServerRemainingSec] = useState(0);
+  const [serverState, setServerState] = useState(navState.serverState || null);
+  const [serverRemainingSec, setServerRemainingSec] = useState(() =>
+    navState.serverState?.running && navState.serverState?.expiresAt
+      ? Math.max(0, Math.floor((navState.serverState.expiresAt - Date.now()) / 1000))
+      : 0
+  );
   const [serverPreviewPath, setServerPreviewPath] = useState(
     navState.serverPreviewPath || initialCache?.serverPreviewPath || '/'
   );
@@ -539,7 +543,7 @@ export default function PreviewPage() {
             ref={previewIframeRef}
             key={`react-full-${previewRunKey}-${liveServerUrl}`}
             title="React Full Page Preview"
-            sandbox="allow-scripts"
+            sandbox="allow-scripts allow-forms"
             srcDoc={effectivePreviewHtml}
             className="w-full h-full border-0 bg-[#ffffff]"
           />

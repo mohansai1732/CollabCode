@@ -1228,6 +1228,7 @@ export default function EditorWorkspace() {
         entryFile: lastPreviewEntryRef.current,
         previewMode: 'server',
         serverPreviewPath: normalized,
+        serverState,
       },
     });
   };
@@ -1266,6 +1267,7 @@ export default function EditorWorkspace() {
           previewHtml,
           entryFile: lastPreviewEntryRef.current,
           previewMode: 'react',
+          serverState,
         },
       });
       return;
@@ -1352,6 +1354,7 @@ export default function EditorWorkspace() {
             previewHtml: response.previewHtml,
             entryFile: targetFile.filename,
             previewMode: 'react',
+            serverState,
           },
         });
       }
