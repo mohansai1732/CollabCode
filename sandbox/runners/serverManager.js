@@ -98,7 +98,7 @@ async function prepareWorkspaceFiles({ realRunDir, files, entryFile, code }) {
       const transformed = await esbuild.transform(fileContent, {
         loader: ext === '.ts' ? 'ts' : 'js',
         format: 'cjs',
-        target: 'node20',
+        target: 'node22',
         sourcefile: relPath,
       });
       await fs.writeFile(absPath, transformed.code, 'utf8');

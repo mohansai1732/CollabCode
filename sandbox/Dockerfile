@@ -1,4 +1,4 @@
-FROM ubuntu:22.04
+FROM ubuntu:24.04
 
 ENV DEBIAN_FRONTEND=noninteractive
 ENV PORT=2000
@@ -10,7 +10,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
     gnupg \
     build-essential \
-    openjdk-17-jdk-headless \
+    openjdk-21-jdk-headless \
     python3 \
     iptables \
     iproute2 \
@@ -19,10 +19,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     dumb-init \
     && rm -rf /var/lib/apt/lists/*
 
-# 2. Install Node.js 20 LTS
+# Precompile <bits/stdc++.h> for fast C++23 sandbox compilation
+RUN STDCXX_HDR=$(find /usr/include -path '*/bits/stdc++.h' | head -n 1) && \
+    if [ -n "$STDCXX_HDR" ]; then \
+      mkdir -p "${STDCXX_HDR}.gch" && \
+      g++ -O0 -std=c++23 -Wall -x c++-header "$STDCXX_HDR" -o "${STDCXX_HDR}.gch/O0_cpp23_wall.gch"; \
+    fi
+
+# 2. Install Node.js 22 LTS
 RUN mkdir -p /etc/apt/keyrings \
     && curl -fsSL https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key | gpg --dearmor -o /etc/apt/keyrings/nodesource.gpg \
-    && echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_20.x nodistro main" > /etc/apt/sources.list.d/nodesource.list \
+    && echo "deb [signed-by=/etc/apt/keyrings/nodesource.gpg] https://deb.nodesource.com/node_22.x nodistro main" > /etc/apt/sources.list.d/nodesource.list \
     && apt-get update \
     && apt-get install -y nodejs \
     && rm -rf /var/lib/apt/lists/*

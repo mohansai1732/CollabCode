@@ -2,10 +2,11 @@
 export const LANGUAGE_OPTIONS = [
   {
     id: 'javascript',
-    label: 'JavaScript',
+    label: 'JavaScript (Node 22)',
     ext: 'js',
-    template: `// JavaScript (Node.js)
-console.log("Hello from JavaScript!");
+    template: `console.log("hello world");
+
+// Your code goes here
 `,
   },
   {
@@ -28,54 +29,65 @@ export default function App() {
   },
   {
     id: 'python',
-    label: 'Python',
+    label: 'Python 3.12',
     ext: 'py',
-    template: `# Python 3
-print("Hello from Python!")
+    template: `print("hello world")
+
+# Your code goes here
 `,
   },
   {
     id: 'c',
-    label: 'C (GCC)',
+    label: 'C (GCC 13)',
     ext: 'c',
     template: `#include <stdio.h>
 
 int main() {
-    printf("Hello from C!\\n");
+    printf("hello world");
+
+    // Your code goes here
+
     return 0;
 }
 `,
   },
   {
     id: 'cpp',
-    label: 'C++ (G++)',
+    label: 'C++ (G++ 13 / C++23)',
     ext: 'cpp',
-    template: `#include <iostream>
+    template: `#include <bits/stdc++.h>
+using namespace std;
 
 int main() {
-    std::cout << "Hello from C++!" << std::endl;
+    cout << "hello world";
+
+    // Your code goes here
+
     return 0;
 }
 `,
   },
   {
     id: 'java',
-    label: 'Java (OpenJDK)',
+    label: 'Java (OpenJDK 21)',
     ext: 'java',
     template: `public class Main {
     public static void main(String[] args) {
-        System.out.println("Hello from Java!");
+        System.out.println("hello world");
+
+        // Your code goes here
     }
 }
 `,
   },
   {
     id: 'typescript',
-    label: 'TypeScript',
+    label: 'TypeScript (Node 22)',
     ext: 'ts',
-    template: `// TypeScript
-const greet = (name: string): string => \`Hello, \${name}!\`;
-console.log(greet("CollabCode"));
+    template: `const message: string = "hello world";
+console.log(message);
+
+// Your code goes here
 `,
   },
   {

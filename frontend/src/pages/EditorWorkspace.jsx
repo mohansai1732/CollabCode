@@ -961,6 +961,24 @@ export default function EditorWorkspace() {
     }
   }, [activeFile?.id, bindActiveFile]);
 
+  const handleEditorBeforeMount = (monacoNs) => {
+    monacoNs.editor.defineTheme('collabcode-black', {
+      base: 'vs-dark',
+      inherit: true,
+      rules: [],
+      colors: {
+        'editor.background': '#000000',
+        'editorGutter.background': '#000000',
+        'editorLineNumber.foreground': '#6e7681',
+        'editorLineNumber.activeForeground': '#e4e4e7',
+        'editor.lineHighlightBackground': '#111113',
+        'editorCursor.foreground': '#ffffff',
+        'editorWidget.background': '#111113',
+        'editorWidget.border': '#27272a',
+      },
+    });
+  };
+
   // Mount editor handler
   const handleEditorMount = (editor, monacoNs) => {
     editorRef.current = editor;
@@ -2037,13 +2055,13 @@ export default function EditorWorkspace() {
 
         {/* Middle: Editor */}
         <Panel defaultSize={chatOpen ? 55 : 80}>
-          <div className="h-full relative bg-[#ffffff]">
+          <div className="h-full relative bg-[#000000]">
             {/* Autosave Indicator Overlay */}
             {(isSaving || lastSaved) && (
-              <div className="absolute top-2 right-6 z-50 px-2 py-1 bg-[#ffffff]/95 backdrop-blur border border-[#e2e2e6] rounded-lg text-[10px] uppercase font-bold tracking-wider text-[#525252] flex items-center gap-1.5 shadow-xs animate-in fade-in zoom-in duration-200">
+              <div className="absolute top-2 right-6 z-50 px-2 py-1 bg-[#18181b]/95 backdrop-blur border border-[#27272a] rounded-lg text-[10px] uppercase font-bold tracking-wider text-[#d4d4d8] flex items-center gap-1.5 shadow-xs animate-in fade-in zoom-in duration-200">
                 {isSaving ? (
                   <>
-                    <div className="w-2 h-2 rounded-full border-2 border-[#262626] border-t-transparent animate-spin" />
+                    <div className="w-2 h-2 rounded-full border-2 border-[#e4e4e7] border-t-transparent animate-spin" />
                     Saving...
                   </>
                 ) : (
@@ -2056,8 +2074,9 @@ export default function EditorWorkspace() {
             )}
             <Editor
               height="100%"
-              theme="light"
+              theme="collabcode-black"
               language={getMonacoLanguage(activeLanguage, activeFile?.filename)}
+              beforeMount={handleEditorBeforeMount}
               onMount={handleEditorMount}
               options={{
                 minimap: { enabled: false },

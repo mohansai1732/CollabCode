@@ -117,7 +117,7 @@ export function terminateProcessTree(child, pid) {
     try {
       execSync(`taskkill /pid ${pid} /T /F`, { stdio: 'ignore' });
     } catch (e) {
-      try { child.kill('SIGKILL'); } catch (err) {}
+      try { child.kill('SIGKILL'); } catch (err) { }
     }
   } else {
     // 1. Try sending SIGKILL to the process group if detached
@@ -125,13 +125,13 @@ export function terminateProcessTree(child, pid) {
       process.kill(-pid, 'SIGKILL');
     } catch (e) {
       // If process group kill fails, kill the direct process
-      try { child.kill('SIGKILL'); } catch (err) {}
+      try { child.kill('SIGKILL'); } catch (err) { }
     }
 
     // 2. Also query any direct children of this PID and kill them explicitly
     try {
       execSync(`pkill -9 -P ${pid} 2>/dev/null || true`, { stdio: 'ignore' });
-    } catch (e) {}
+    } catch (e) { }
   }
 }
 
@@ -193,9 +193,9 @@ function runProcess({ command, args, cwd, stdin = '', timeoutMs = DEFAULT_TIMEOU
       if (forceKillTimer) clearTimeout(forceKillTimer);
 
       // Force-close stdio streams to prevent hanging pipes
-      try { child.stdout?.destroy(); } catch (e) {}
-      try { child.stderr?.destroy(); } catch (e) {}
-      try { child.stdin?.destroy(); } catch (e) {}
+      try { child.stdout?.destroy(); } catch (e) { }
+      try { child.stderr?.destroy(); } catch (e) { }
+      try { child.stdin?.destroy(); } catch (e) { }
 
       resolve(result);
     }
@@ -225,7 +225,7 @@ function runProcess({ command, args, cwd, stdin = '', timeoutMs = DEFAULT_TIMEOU
         // Child might have exited immediately
       }
     } else if (child.stdin) {
-      try { child.stdin.end(); } catch (e) {}
+      try { child.stdin.end(); } catch (e) { }
     }
 
     child.stdout.on('data', (data) => {
@@ -307,7 +307,7 @@ export async function executeCode({ language, code, entryFile, files, stdin = ''
       try {
         await fs.chmod(runsParentDir, 0o777);
         await fs.chmod(runDir, 0o777);
-      } catch (e) {}
+      } catch (e) { }
     }
 
     const lang = String(language || '').toLowerCase().trim();
@@ -321,9 +321,9 @@ export async function executeCode({ language, code, entryFile, files, stdin = ''
         // Compile
         const compile = await runProcess({
           command: 'gcc',
-          args: ['-O0', '-Wall', 'main.c', '-o', IS_WINDOWS ? 'main.exe' : 'main'],
+          args: ['-O0', '-std=c17', '-Wall', 'main.c', '-o', IS_WINDOWS ? 'main.exe' : 'main'],
           cwd: runDir,
-          timeoutMs: 10000,
+          timeoutMs: 25000,
           runAsSandboxUser: false // Compile as normal user
         });
 
@@ -359,9 +359,9 @@ export async function executeCode({ language, code, entryFile, files, stdin = ''
         // Compile
         const compile = await runProcess({
           command: 'g++',
-          args: ['-O0', '-std=c++17', '-Wall', 'main.cpp', '-o', IS_WINDOWS ? 'main.exe' : 'main'],
+          args: ['-O0', '-std=c++23', '-Wall', 'main.cpp', '-o', IS_WINDOWS ? 'main.exe' : 'main'],
           cwd: runDir,
-          timeoutMs: 10000,
+          timeoutMs: 25000,
           runAsSandboxUser: false
         });
 
@@ -403,7 +403,7 @@ export async function executeCode({ language, code, entryFile, files, stdin = ''
           command: 'javac',
           args: [`${className}.java`],
           cwd: runDir,
-          timeoutMs: 10000,
+          timeoutMs: 25000,
           runAsSandboxUser: false
         });
 
@@ -477,7 +477,7 @@ export async function executeCode({ language, code, entryFile, files, stdin = ''
               const transformed = await esbuild.transform(fileContent, {
                 loader: ext === '.ts' ? 'ts' : 'js',
                 format: 'cjs',
-                target: 'node20',
+                target: 'node22',
                 sourcefile: relPath,
               });
               await fs.writeFile(absPath, transformed.code, 'utf8');
@@ -488,9 +488,9 @@ export async function executeCode({ language, code, entryFile, files, stdin = ''
         } catch (compileErr) {
           const msg = Array.isArray(compileErr?.errors) && compileErr.errors.length > 0
             ? compileErr.errors.map((e) => {
-                const loc = e.location ? `${e.location.file}:${e.location.line}:${e.location.column}: ` : '';
-                return `${loc}${e.text}`;
-              }).join('\n')
+              const loc = e.location ? `${e.location.file}:${e.location.line}:${e.location.column}: ` : '';
+              return `${loc}${e.text}`;
+            }).join('\n')
             : (compileErr?.message || 'Compilation failed');
           return {
             stdout: '',
@@ -558,29 +558,29 @@ export async function executeCode({ language, code, entryFile, files, stdin = ''
         const previewEntryCode = userCallsCreateRoot
           ? `import ${JSON.stringify(importSpecifier)};\n`
           : [
-              `import * as Entry from ${JSON.stringify(importSpecifier)};`,
-              `import React from 'react';`,
-              `import { createRoot } from 'react-dom/client';`,
-              `class PreviewErrorBoundary extends React.Component {`,
-              `  constructor(props) { super(props); this.state = { error: null }; }`,
-              `  static getDerivedStateFromError(error) { return { error }; }`,
-              `  render() {`,
-              `    if (this.state.error) {`,
-              `      return React.createElement('pre', { style: { color: '#dc2626', background: '#fef2f2', padding: '12px', borderRadius: '8px', border: '1px solid #fecaca', whiteSpace: 'pre-wrap' } }, this.state.error.stack || this.state.error.message || String(this.state.error));`,
-              `    }`,
-              `    return this.props.children;`,
-              `  }`,
-              `}`,
-              `const RootComp = Entry['default'] !== undefined ? Entry['default'] : Entry['App'];`,
-              `const mountEl = typeof document !== 'undefined' ? document.getElementById('root') : null;`,
-              `if (mountEl) {`,
-              `  if (React.isValidElement(RootComp)) {`,
-              `    createRoot(mountEl).render(React.createElement(PreviewErrorBoundary, null, RootComp));`,
-              `  } else if (typeof RootComp === 'function') {`,
-              `    createRoot(mountEl).render(React.createElement(PreviewErrorBoundary, null, React.createElement(RootComp)));`,
-              `  }`,
-              `}`,
-            ].join('\n');
+            `import * as Entry from ${JSON.stringify(importSpecifier)};`,
+            `import React from 'react';`,
+            `import { createRoot } from 'react-dom/client';`,
+            `class PreviewErrorBoundary extends React.Component {`,
+            `  constructor(props) { super(props); this.state = { error: null }; }`,
+            `  static getDerivedStateFromError(error) { return { error }; }`,
+            `  render() {`,
+            `    if (this.state.error) {`,
+            `      return React.createElement('pre', { style: { color: '#dc2626', background: '#fef2f2', padding: '12px', borderRadius: '8px', border: '1px solid #fecaca', whiteSpace: 'pre-wrap' } }, this.state.error.stack || this.state.error.message || String(this.state.error));`,
+            `    }`,
+            `    return this.props.children;`,
+            `  }`,
+            `}`,
+            `const RootComp = Entry['default'] !== undefined ? Entry['default'] : Entry['App'];`,
+            `const mountEl = typeof document !== 'undefined' ? document.getElementById('root') : null;`,
+            `if (mountEl) {`,
+            `  if (React.isValidElement(RootComp)) {`,
+            `    createRoot(mountEl).render(React.createElement(PreviewErrorBoundary, null, RootComp));`,
+            `  } else if (typeof RootComp === 'function') {`,
+            `    createRoot(mountEl).render(React.createElement(PreviewErrorBoundary, null, React.createElement(RootComp)));`,
+            `  }`,
+            `}`,
+          ].join('\n');
 
         await fs.writeFile(previewEntryPath, previewEntryCode, 'utf8');
 
