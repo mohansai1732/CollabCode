@@ -6,12 +6,81 @@ import { createRequire } from 'module';
 import { spawn, execSync } from 'child_process';
 import { v4 as uuidv4 } from 'uuid';
 import * as esbuild from 'esbuild';
+import { compile as compileTailwind } from 'tailwindcss';
 
 const MAX_OUTPUT_BYTES = 64 * 1024; // 64 KB max output
 const DEFAULT_TIMEOUT_MS = 5000;    // 5 seconds max execution
 export const IS_WINDOWS = process.platform === 'win32';
 export const SANDBOX_NODE_MODULES = path.resolve(import.meta.dirname, '..', 'node_modules');
+const TAILWIND_PKG_DIR = path.join(SANDBOX_NODE_MODULES, 'tailwindcss');
 const sandboxRequire = createRequire(path.join(SANDBOX_NODE_MODULES, '_anchor.js'));
+
+let baseTailwindCompilerPromise = null;
+
+async function loadTailwindStylesheet(id, base, userRootDir = null) {
+  if (id === 'tailwindcss' || id === 'tailwindcss/index.css') {
+    const target = path.join(TAILWIND_PKG_DIR, 'index.css');
+    return { path: target, base: TAILWIND_PKG_DIR, content: await fs.readFile(target, 'utf8') };
+  }
+  if (id.startsWith('tailwindcss/')) {
+    const relTw = id.slice('tailwindcss/'.length);
+    const resolvedTw = path.resolve(TAILWIND_PKG_DIR, relTw.endsWith('.css') ? relTw : `${relTw}.css`);
+    if (resolvedTw !== TAILWIND_PKG_DIR && !resolvedTw.startsWith(TAILWIND_PKG_DIR + path.sep)) {
+      throw new Error(`Invalid Tailwind stylesheet path: "${id}"`);
+    }
+    return { path: resolvedTw, base: path.dirname(resolvedTw), content: await fs.readFile(resolvedTw, 'utf8') };
+  }
+  const baseDir = base || TAILWIND_PKG_DIR;
+  const resolved = path.resolve(baseDir, id);
+  const inTailwind = resolved === TAILWIND_PKG_DIR || resolved.startsWith(TAILWIND_PKG_DIR + path.sep);
+  const inUserDir = userRootDir && (resolved === userRootDir || resolved.startsWith(userRootDir + path.sep));
+  if (!inTailwind && !inUserDir) {
+    throw new Error(`Stylesheet import outside sandbox is blocked: "${id}"`);
+  }
+  return { path: resolved, base: path.dirname(resolved), content: await fs.readFile(resolved, 'utf8') };
+}
+
+function getBaseTailwindCompiler() {
+  if (!baseTailwindCompilerPromise) {
+    baseTailwindCompilerPromise = compileTailwind('@import "tailwindcss";', {
+      base: TAILWIND_PKG_DIR,
+      loadStylesheet: (id, base) => loadTailwindStylesheet(id, base),
+    }).catch((err) => {
+      baseTailwindCompilerPromise = null;
+      throw err;
+    });
+  }
+  return baseTailwindCompilerPromise;
+}
+
+function extractTailwindCandidates(sources) {
+  const candidates = new Set();
+  const addTokens = (chunk) => {
+    if (!chunk) return;
+    for (const raw of chunk.split(/\s+/)) {
+      const token = raw.trim();
+      if (token && token.length <= 120 && !/[<>"{}`]/.test(token)) {
+        candidates.add(token);
+        if (candidates.size >= 5000) return;
+      }
+    }
+  };
+
+  for (const src of sources) {
+    if (typeof src !== 'string' || !src) continue;
+    // Extract string literals ('...' / "...") and static template chunks (`...`)
+    const quotedRegex = /"([^"\\]|\\.)*"|'([^'\\]|\\.)*'/g;
+    let m;
+    while ((m = quotedRegex.exec(src)) !== null && candidates.size < 5000) {
+      addTokens(m[0].slice(1, -1));
+    }
+    const tplChunkRegex = /(?:`|})([^`$\\]|\\.|\$(?!\{))+/g;
+    while ((m = tplChunkRegex.exec(src)) !== null && candidates.size < 5000) {
+      addTokens(m[0].slice(1));
+    }
+  }
+  return Array.from(candidates);
+}
 
 const ALLOWED_REACT_BARE_PACKAGES = new Set([
   'react',
@@ -36,18 +105,22 @@ export function normalizeWorkspacePath(rawPath) {
   return parts.join('/');
 }
 
-function buildReactPreviewHtml(bundleJs, bundleCss) {
+function buildReactPreviewHtml(bundleJs, bundleCss, tailwindCss = '') {
   const safeJs = (bundleJs || '').replace(/<\/script/gi, '<\\/script');
   const safeCss = (bundleCss || '').replace(/<\/style/gi, '<\\/style');
+  const safeTailwind = (tailwindCss || '').replace(/<\/style/gi, '<\\/style');
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  ${safeTailwind ? `<style>${safeTailwind}</style>` : ''}
   <style>
-    *, *::before, *::after { box-sizing: border-box; }
-    html, body { margin: 0; padding: 0; height: 100%; font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: #18181b; background: #ffffff; }
-    #root { min-height: 100%; }
+    @layer base {
+      *, *::before, *::after { box-sizing: border-box; }
+      html, body { margin: 0; padding: 0; height: 100%; font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: #18181b; background: #ffffff; }
+      #root { min-height: 100%; }
+    }
     #collabcode-runtime-error { display: none; margin: 12px; padding: 12px; border-radius: 8px; border: 1px solid #fecaca; background: #fef2f2; color: #dc2626; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; white-space: pre-wrap; }
   </style>
   ${safeCss ? `<style>${safeCss}</style>` : ''}
@@ -588,10 +661,52 @@ export async function executeCode({ language, code, entryFile, files, stdin = ''
           ? fsSync.realpathSync(SANDBOX_NODE_MODULES)
           : SANDBOX_NODE_MODULES;
 
+        const sourceTexts = [code];
+        if (files && typeof files === 'object' && !Array.isArray(files)) {
+          for (const content of Object.values(files)) {
+            if (typeof content === 'string') sourceTexts.push(content);
+          }
+        }
+        const tailwindCandidates = extractTailwindCandidates(sourceTexts);
+        let customTailwindLoaded = false;
+
         const resolveExts = ['', '.jsx', '.tsx', '.js', '.ts', '.css', '.json', '/index.jsx', '/index.tsx', '/index.js', '/index.ts'];
         const sandboxResolverPlugin = {
           name: 'collabcode-sandbox-resolver',
           setup(build) {
+            build.onLoad({ filter: /\.css$/ }, async (args) => {
+              const resolvedPath = path.resolve(args.path);
+              if (resolvedPath !== realRunDir && !resolvedPath.startsWith(realRunDir + path.sep)) {
+                return null;
+              }
+              const cssSrc = await fs.readFile(resolvedPath, 'utf8');
+              if (!/@import\s+["']tailwindcss|@tailwind\b|@apply\b|@theme\b/.test(cssSrc)) {
+                return null;
+              }
+              let normalizedCss = cssSrc;
+              if (/@tailwind\b/.test(normalizedCss)) {
+                let insertedImport = false;
+                normalizedCss = normalizedCss.replace(
+                  /@tailwind\s+(?:base|components|utilities)\s*;?/g,
+                  () => {
+                    if (insertedImport) return '';
+                    insertedImport = true;
+                    return '@import "tailwindcss";';
+                  }
+                );
+              }
+              try {
+                const compiled = await compileTailwind(normalizedCss, {
+                  base: path.dirname(resolvedPath),
+                  loadStylesheet: (id, base) => loadTailwindStylesheet(id, base, realRunDir),
+                });
+                customTailwindLoaded = true;
+                return { contents: compiled.build(tailwindCandidates), loader: 'css' };
+              } catch (twErr) {
+                return { errors: [{ text: twErr?.message || 'Tailwind CSS compilation failed' }] };
+              }
+            });
+
             build.onResolve({ filter: /.*/ }, (args) => {
               if (args.kind === 'entry-point') {
                 return { path: previewEntryPath };
@@ -687,8 +802,14 @@ export async function executeCode({ language, code, entryFile, files, stdin = ''
           else if (out.path.endsWith('.js')) bundleJs += out.text;
         }
 
+        let tailwindCss = '';
+        if (!customTailwindLoaded && tailwindCandidates.length > 0) {
+          const twCompiler = await getBaseTailwindCompiler();
+          tailwindCss = twCompiler.build(tailwindCandidates);
+        }
+
         const elapsed = Date.now() - compileStart;
-        const previewHtml = buildReactPreviewHtml(bundleJs, bundleCss);
+        const previewHtml = buildReactPreviewHtml(bundleJs, bundleCss, tailwindCss);
         return {
           isReactPreview: true,
           previewHtml,
