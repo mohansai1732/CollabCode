@@ -147,9 +147,10 @@ export class MonacoBinding {
     this._monacoDisposeHandler = monacoModel.onWillDispose(() => {
       this.destroy()
     })
+    this._cursorDisposables = []
     if (awareness) {
       editors.forEach(editor => {
-        editor.onDidChangeCursorSelection(() => {
+        const cursorDisp = editor.onDidChangeCursorSelection(() => {
           if (editor.getModel() === monacoModel) {
             const sel = editor.getSelection()
             if (sel === null) {
@@ -168,6 +169,7 @@ export class MonacoBinding {
             })
           }
         })
+        this._cursorDisposables.push(cursorDisp)
         awareness.on('change', this._rerenderDecorations)
       })
       this.awareness = awareness
@@ -177,6 +179,10 @@ export class MonacoBinding {
   destroy () {
     this._monacoChangeHandler.dispose()
     this._monacoDisposeHandler.dispose()
+    if (this._cursorDisposables) {
+      this._cursorDisposables.forEach(d => d.dispose())
+      this._cursorDisposables = []
+    }
     this.ytext.unobserve(this._ytextObserver)
     this.doc.off('beforeAllTransactions', this._beforeTransaction)
     if (this.awareness) {

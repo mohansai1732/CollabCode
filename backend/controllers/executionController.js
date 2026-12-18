@@ -3,7 +3,7 @@ import axios from 'axios';
 import { db } from '../config/firebaseAdmin.js';
 import { isMember } from './roomController.js';
 import { normalizeSafeFilename } from './fileController.js';
-import { getIO } from '../sockets/socketManager.js';
+import { getIO, getYSocketIO } from '../sockets/socketManager.js';
 
 // Active persistent sandbox servers keyed by roomId and live iframe proxyToken
 const roomServerSessions = new Map();
@@ -196,6 +196,26 @@ async function syncChangedTxtFilesToRoom(roomId, changedTxtFiles) {
     }
 
     if (synced.length > 0) {
+      const yio = getYSocketIO();
+      const yDoc = yio?.documents?.get(roomId);
+      if (yDoc) {
+        yDoc.transact(() => {
+          const langs = yDoc.getMap('langs');
+          for (const f of synced) {
+            langs.set(f.id, f.language || 'text');
+            if (f.serverSyncedAt) {
+              langs.set(`__srv_sync_${f.id}`, f.serverSyncedAt);
+            }
+            const ytext = yDoc.getText(f.id);
+            const nextContent = typeof f.content === 'string' ? f.content : '';
+            if (ytext.toString() !== nextContent) {
+              if (ytext.length > 0) ytext.delete(0, ytext.length);
+              if (nextContent) ytext.insert(0, nextContent);
+            }
+          }
+        });
+      }
+
       const io = getIO();
       if (io) {
         io.to(`app:${roomId}`).emit('room:files-synced', { roomId, files: synced });

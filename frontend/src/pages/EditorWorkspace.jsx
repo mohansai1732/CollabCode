@@ -71,6 +71,21 @@ import {
   deleteFile,
 } from '@/services/filesApi';
 
+function getExpandedFolderPatch(filenames) {
+  const patch = {};
+  for (const name of filenames) {
+    if (!name || !name.includes('/')) continue;
+    const segs = name.split('/');
+    segs.pop();
+    let acc = '';
+    for (const seg of segs) {
+      acc = acc ? `${acc}/${seg}` : seg;
+      patch[acc] = false;
+    }
+  }
+  return patch;
+}
+
 const COLORS = ['#262626', '#525252', '#16a34a', '#d97706', '#dc2626'];
 
 function isServerEntryCode(code) {
@@ -214,7 +229,7 @@ export default function EditorWorkspace() {
   const monacoNsRef = useRef(null);
   const bindingRef = useRef(null);
   const modelRef = useRef(null);
-  const hydratedRef = useRef(false);
+  const hydratedDocRef = useRef(null);
   const chatEndRef = useRef(null);
   const chatContainerRef = useRef(null);
   const isNearBottomRef = useRef(true);
@@ -644,18 +659,7 @@ export default function EditorWorkspace() {
       return next;
     });
 
-    const folderExpansions = {};
-    for (const incoming of payload.files) {
-      if (incoming?.filename?.includes('/')) {
-        const segs = incoming.filename.split('/');
-        segs.pop();
-        let acc = '';
-        for (const seg of segs) {
-          acc = acc ? `${acc}/${seg}` : seg;
-          folderExpansions[acc] = false;
-        }
-      }
-    }
+    const folderExpansions = getExpandedFolderPatch(payload.files.map((f) => f?.filename));
     if (Object.keys(folderExpansions).length > 0) {
       setCollapsedFolders((prev) => ({ ...prev, ...folderExpansions }));
     }
@@ -679,6 +683,71 @@ export default function EditorWorkspace() {
     }
   }, [roomId, doc, langs]);
 
+  const handleFileCreated = useCallback((payload) => {
+    const incoming = payload?.file;
+    if (!incoming?.id || (payload.roomId && payload.roomId !== roomId)) return;
+
+    setFiles((prev) => {
+      if (prev.some((f) => f.id === incoming.id || f.filename === incoming.filename)) {
+        return prev.map((f) => (f.id === incoming.id ? { ...f, ...incoming } : f));
+      }
+      return [...prev, incoming];
+    });
+
+    const folderPatch = getExpandedFolderPatch([incoming.filename]);
+    if (Object.keys(folderPatch).length > 0) {
+      setCollapsedFolders((prev) => ({ ...prev, ...folderPatch }));
+    }
+
+    if (doc && langs) {
+      doc.transact(() => {
+        if (!langs.has(incoming.id)) {
+          langs.set(incoming.id, incoming.language || detectLangFromFilename(incoming.filename) || 'javascript');
+        }
+      }, 'server-sync');
+    }
+  }, [roomId, doc, langs]);
+
+  const handleFileUpdated = useCallback((payload) => {
+    const updated = payload?.file;
+    if (!updated?.id || (payload.roomId && payload.roomId !== roomId)) return;
+
+    setFiles((prev) => prev.map((f) => (f.id === updated.id ? { ...f, ...updated } : f)));
+
+    const folderPatch = getExpandedFolderPatch([updated.filename]);
+    if (Object.keys(folderPatch).length > 0) {
+      setCollapsedFolders((prev) => ({ ...prev, ...folderPatch }));
+    }
+
+    if (doc && langs && updated.language) {
+      doc.transact(() => {
+        langs.set(updated.id, updated.language);
+      }, 'server-sync');
+    }
+
+    if (activeFileId === updated.id && modelRef.current && monacoNsRef.current) {
+      const nextLang = getMonacoLanguage(updated.language || detectLangFromFilename(updated.filename), updated.filename);
+      monacoNsRef.current.editor.setModelLanguage(modelRef.current, nextLang);
+    }
+  }, [roomId, doc, langs, activeFileId]);
+
+  const handleFileDeleted = useCallback((payload) => {
+    const deletedId = payload?.fileId;
+    if (!deletedId || (payload.roomId && payload.roomId !== roomId)) return;
+
+    setFiles((prev) => {
+      const remaining = prev.filter((f) => f.id !== deletedId);
+      setActiveFileId((currId) => (currId === deletedId ? (remaining[0]?.id || null) : currId));
+      return remaining;
+    });
+
+    if (activeFileId === deletedId && saveTimerRef.current) {
+      clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+      setIsSaving(false);
+    }
+  }, [roomId, activeFileId]);
+
   const { peerCount, messages, sendMessage } = useChatSocket(
     hasAccess && !removedInfo.isRemoved ? roomId : null,
     displayName,
@@ -691,6 +760,9 @@ export default function EditorWorkspace() {
       onRequestUpdated: handleRequestUpdated,
       onServerStatus: handleServerStatusEvent,
       onFilesSynced: handleFilesSynced,
+      onFileCreated: handleFileCreated,
+      onFileUpdated: handleFileUpdated,
+      onFileDeleted: handleFileDeleted,
     }
   );
 
@@ -767,7 +839,7 @@ export default function EditorWorkspace() {
   useEffect(() => {
     if (!synced || !doc || !sources || !langs || !roomId) return;
 
-    if (hydratedRef.current) {
+    if (hydratedDocRef.current === doc) {
       setIsSyncing(false);
       return;
     }
@@ -785,6 +857,7 @@ export default function EditorWorkspace() {
         }
 
         doc.transact(() => {
+          const serverSeeded = Boolean(langs.get('__seeded'));
           fetchedFiles.forEach(file => {
             const t = doc.getText(file.id);
             const lastSyncedAt = langs.get(`__srv_sync_${file.id}`) || 0;
@@ -794,7 +867,7 @@ export default function EditorWorkspace() {
                 if (file.content) t.insert(0, file.content);
               }
               langs.set(`__srv_sync_${file.id}`, file.serverSyncedAt);
-            } else if (t.length === 0 && file.content) {
+            } else if (!serverSeeded && t.length === 0 && file.content) {
               t.insert(0, file.content);
             }
             if (!langs.has(file.id)) {
@@ -803,7 +876,7 @@ export default function EditorWorkspace() {
           });
         }, 'server-sync');
 
-        hydratedRef.current = true;
+        hydratedDocRef.current = doc;
         setIsSyncing(false);
       } catch (e) {
         console.warn('Hydration failed:', e.message);
@@ -836,6 +909,7 @@ export default function EditorWorkspace() {
         monacoLang,
         uri
       );
+      model.setEOL(monacoNs.editor.EndOfLineSequence.LF);
     } else {
       monacoNs.editor.setModelLanguage(model, monacoLang);
     }
@@ -980,32 +1054,23 @@ export default function EditorWorkspace() {
         content: initialTemplate,
       });
 
-      // Update local state
-      setFiles(prev => [...prev, newFile]);
+      // Update local state (deduplicated in case room:file-created arrived first)
+      setFiles(prev => (prev.some(f => f.id === newFile.id) ? prev : [...prev, newFile]));
       setActiveFileId(newFile.id);
-      if (cleanName.includes('/')) {
-        const segs = cleanName.split('/');
-        segs.pop();
-        setCollapsedFolders((prev) => {
-          const next = { ...prev };
-          let acc = '';
-          for (const s of segs) {
-            acc = acc ? `${acc}/${s}` : s;
-            next[acc] = false;
-          }
-          return next;
-        });
+      const folderPatch = getExpandedFolderPatch([cleanName]);
+      if (Object.keys(folderPatch).length > 0) {
+        setCollapsedFolders((prev) => ({ ...prev, ...folderPatch }));
       }
 
-      // Initialize in Yjs doc
+      // Initialize in Yjs doc only if server did not already seed it
       if (doc && langs) {
         doc.transact(() => {
           langs.set(newFile.id, chosenLang);
           const t = doc.getText(newFile.id);
-          if (t.length === 0 && initialTemplate) {
+          if (!langs.get('__seeded') && t.length === 0 && initialTemplate) {
             t.insert(0, initialTemplate);
           }
-        });
+        }, 'server-sync');
       }
 
       setShowNewFileModal(false);
@@ -1166,7 +1231,7 @@ export default function EditorWorkspace() {
     const roomFiles = {};
     for (const f of files) {
       const yText = doc?.getText(f.id);
-      const syncedText = yText && (hydratedRef.current || yText.length > 0) ? yText.toString() : (f.content || '');
+      const syncedText = yText && (hydratedDocRef.current === doc || yText.length > 0) ? yText.toString() : (f.content || '');
       roomFiles[f.filename] = f.id === activeFile?.id ? activeContent : syncedText;
     }
     return roomFiles;

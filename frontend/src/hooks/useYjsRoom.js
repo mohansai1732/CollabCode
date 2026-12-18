@@ -5,7 +5,8 @@ import { SocketIOProvider } from 'y-socket.io';
 const SOCKET_URL = (import.meta.env.VITE_SOCKET_URL || (typeof window !== 'undefined' ? window.location.origin : '')).replace(/\/+$/, '');
 
 /**
- * One Y.Doc + SocketIOProvider per roomId. Cleans up on room change / unmount.
+ * One Y.Doc + SocketIOProvider per roomId. Waits for the server sync-step-1
+ * state update before marking synced: true so clients never hydrate stale/empty docs.
  */
 export function useYjsRoom(roomId) {
   const [state, setState] = useState({
@@ -21,49 +22,69 @@ export function useYjsRoom(roomId) {
   useEffect(() => {
     if (!roomId) return;
     let cancelled = false;
+    let initialStateApplied = false;
     const doc = new Y.Doc();
     const sources = doc.getMap('sources');
     const langs = doc.getMap('langs');
 
-    console.log(`[Yjs] Connecting to ${SOCKET_URL} for room ${roomId}`);
-
-    const provider = new SocketIOProvider(SOCKET_URL, roomId, doc, {
-      disableBc: false, 
-      autoConnect: true,
-      // Force websocket transport for better production stability on Render
-      // and add more connection options
-      transports: ['websocket'],
-      reconnectionAttempts: 10,
-    });
+    const provider = new SocketIOProvider(
+      SOCKET_URL,
+      roomId,
+      doc,
+      {
+        disableBc: false,
+        autoConnect: false,
+      },
+      {
+        transports: ['websocket'],
+        reconnectionAttempts: 10,
+      }
+    );
 
     providerRef.current = provider;
-    // console.log(provider);
 
-    provider.socket.on("room:removed", () => {
-      console.log("You were removed from the room.");
-    });
+    const markSyncedAfterServerState = () => {
+      if (cancelled) return;
+      provider.socket.emit('sync-step-1', Y.encodeStateVector(doc), (serverUpdate) => {
+        if (cancelled) return;
+        if (serverUpdate && serverUpdate.byteLength !== undefined ? serverUpdate.byteLength > 0 : serverUpdate?.length > 0) {
+          Y.applyUpdate(doc, new Uint8Array(serverUpdate), provider);
+        }
+        if (!initialStateApplied) {
+          initialStateApplied = true;
+          setState({ doc, provider, sources, langs, synced: true });
+        }
+      });
+    };
 
-    setState({ doc, provider, sources, langs, synced: false });
+    const onSocketConnect = () => {
+      markSyncedAfterServerState();
+    };
 
-    const onSynced = (isSynced) => {
-      console.log(`[Yjs] Synced status for ${roomId}:`, isSynced);
-      if (!cancelled) {
-        setState({ doc, provider, sources, langs, synced: !!isSynced });
+    const onSyncedFallback = (isSynced) => {
+      if (cancelled || !isSynced) return;
+      if (provider.socket.connected && !initialStateApplied) {
+        markSyncedAfterServerState();
       }
     };
 
-    provider.on('synced', onSynced);
-    
-    // Add event listeners for debug
-    provider.on('status', ({ status }) => {
-      console.log(`[Yjs] Connection status for ${roomId}:`, status);
+    provider.socket.on('connect', onSocketConnect);
+    provider.on('synced', onSyncedFallback);
+    provider.socket.on('room:removed', () => {
+      console.log('You were removed from the room.');
     });
 
+    setState({ doc, provider, sources, langs, synced: false });
     provider.connect();
+
+    if (provider.socket.connected) {
+      markSyncedAfterServerState();
+    }
 
     return () => {
       cancelled = true;
-      provider.off('synced', onSynced);
+      provider.socket.off('connect', onSocketConnect);
+      provider.off('synced', onSyncedFallback);
       provider.destroy();
       providerRef.current = null;
       setState({

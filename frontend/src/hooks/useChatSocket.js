@@ -5,16 +5,16 @@ const SOCKET_URL = (import.meta.env.VITE_SOCKET_URL || (typeof window !== 'undef
 
 // This is the normal application Socket.IO connection. It intentionally does not
 // carry Yjs updates; document sync remains exclusively in useYjsRoom.
-export function useChatSocket(roomId, displayName, userId, { onMemberUpdated, onMemberRemoved, onRoomRemoved, onCodeOutput, onRequestUpdated, onServerStatus, onFilesSynced } = {}) {
+export function useChatSocket(roomId, displayName, userId, { onMemberUpdated, onMemberRemoved, onRoomRemoved, onCodeOutput, onRequestUpdated, onServerStatus, onFilesSynced, onFileCreated, onFileUpdated, onFileDeleted } = {}) {
   const [connected, setConnected] = useState(false);
   const [peerCount, setPeerCount] = useState(1);
   const [messages, setMessages] = useState([]);
   const socketRef = useRef(null);
-  const callbacksRef = useRef({ onMemberUpdated, onMemberRemoved, onRoomRemoved, onCodeOutput, onRequestUpdated, onServerStatus, onFilesSynced });
+  const callbacksRef = useRef({ onMemberUpdated, onMemberRemoved, onRoomRemoved, onCodeOutput, onRequestUpdated, onServerStatus, onFilesSynced, onFileCreated, onFileUpdated, onFileDeleted });
 
   useEffect(() => {
-    callbacksRef.current = { onMemberUpdated, onMemberRemoved, onRoomRemoved, onCodeOutput, onRequestUpdated, onServerStatus, onFilesSynced };
-  }, [onMemberUpdated, onMemberRemoved, onRoomRemoved, onCodeOutput, onRequestUpdated, onServerStatus, onFilesSynced]);
+    callbacksRef.current = { onMemberUpdated, onMemberRemoved, onRoomRemoved, onCodeOutput, onRequestUpdated, onServerStatus, onFilesSynced, onFileCreated, onFileUpdated, onFileDeleted };
+  }, [onMemberUpdated, onMemberRemoved, onRoomRemoved, onCodeOutput, onRequestUpdated, onServerStatus, onFilesSynced, onFileCreated, onFileUpdated, onFileDeleted]);
 
   useEffect(() => {
     if (!roomId || !userId) return;
@@ -37,6 +37,9 @@ export function useChatSocket(roomId, displayName, userId, { onMemberUpdated, on
     const onReqUpd = data => callbacksRef.current.onRequestUpdated?.(data);
     const onSrvStatus = data => callbacksRef.current.onServerStatus?.(data);
     const onFilesSync = data => callbacksRef.current.onFilesSynced?.(data);
+    const onFileCreate = data => callbacksRef.current.onFileCreated?.(data);
+    const onFileUpdate = data => callbacksRef.current.onFileUpdated?.(data);
+    const onFileDelete = data => callbacksRef.current.onFileDeleted?.(data);
 
     socket.on('connect', onConnect);
     socket.on('reconnect', onConnect);
@@ -52,6 +55,9 @@ export function useChatSocket(roomId, displayName, userId, { onMemberUpdated, on
     socket.on('room:member-joined', onReqUpd);
     socket.on('server:status', onSrvStatus);
     socket.on('room:files-synced', onFilesSync);
+    socket.on('room:file-created', onFileCreate);
+    socket.on('room:file-updated', onFileUpdate);
+    socket.on('room:file-deleted', onFileDelete);
 
     if (socket.connected) {
       onConnect();
@@ -72,6 +78,9 @@ export function useChatSocket(roomId, displayName, userId, { onMemberUpdated, on
       socket.off('room:member-joined', onReqUpd);
       socket.off('server:status', onSrvStatus);
       socket.off('room:files-synced', onFilesSync);
+      socket.off('room:file-created', onFileCreate);
+      socket.off('room:file-updated', onFileUpdate);
+      socket.off('room:file-deleted', onFileDelete);
       socket.disconnect();
       socketRef.current = null;
     };

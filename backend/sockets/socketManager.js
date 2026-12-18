@@ -1,4 +1,5 @@
 let io = null;
+let ySocketIO = null;
 
 export function setIO(socketIO) {
   io = socketIO;
@@ -6,6 +7,14 @@ export function setIO(socketIO) {
 
 export function getIO() {
   return io;
+}
+
+export function setYSocketIO(ysocketioInstance) {
+  ySocketIO = ysocketioInstance;
+}
+
+export function getYSocketIO() {
+  return ySocketIO;
 }
 
 export function disconnectRoomUser(roomId, userId, hostName = 'Host') {

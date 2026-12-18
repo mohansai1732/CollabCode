@@ -1,5 +1,6 @@
 import { db } from '../config/firebaseAdmin.js';
 import { isMember } from './roomController.js';
+import { getIO, getYSocketIO } from '../sockets/socketManager.js';
 
 function valid(value) {
   return typeof value === 'string' && value.trim().length > 0;
@@ -192,7 +193,28 @@ export async function createFile(req, res, next) {
     };
 
     await ref.set(file);
-    return res.status(201).json({ file: { id: ref.id, ...file } });
+    const createdFile = { id: ref.id, ...file };
+
+    // Initialize in active server Y.Doc once so clients do not double-insert initial template
+    const yio = getYSocketIO();
+    const yDoc = yio?.documents?.get(roomId);
+    if (yDoc) {
+      yDoc.transact(() => {
+        const langs = yDoc.getMap('langs');
+        langs.set(ref.id, lang);
+        const ytext = yDoc.getText(ref.id);
+        if (ytext.length === 0 && createdFile.content) {
+          ytext.insert(0, createdFile.content);
+        }
+      });
+    }
+
+    const io = getIO();
+    if (io) {
+      io.to(`app:${roomId}`).emit('room:file-created', { roomId, file: createdFile });
+    }
+
+    return res.status(201).json({ file: createdFile });
   } catch (error) {
     next(error);
   }
@@ -260,8 +282,23 @@ export async function updateFile(req, res, next) {
 
     await ref.update(update);
     const updatedDoc = await ref.get();
+    const updatedFile = { id: updatedDoc.id, ...updatedDoc.data() };
 
-    return res.json({ file: { id: updatedDoc.id, ...updatedDoc.data() } });
+    if (targetRoomId && (update.filename !== undefined || update.language !== undefined)) {
+      const yio = getYSocketIO();
+      const yDoc = yio?.documents?.get(targetRoomId);
+      if (yDoc && updatedFile.language) {
+        yDoc.transact(() => {
+          yDoc.getMap('langs').set(updatedFile.id, updatedFile.language);
+        });
+      }
+      const io = getIO();
+      if (io) {
+        io.to(`app:${targetRoomId}`).emit('room:file-updated', { roomId: targetRoomId, file: updatedFile });
+      }
+    }
+
+    return res.json({ file: updatedFile });
   } catch (error) {
     next(error);
   }
@@ -290,6 +327,25 @@ export async function deleteFile(req, res, next) {
     }
 
     await ref.delete();
+
+    if (fileData.roomId) {
+      const yio = getYSocketIO();
+      const yDoc = yio?.documents?.get(fileData.roomId);
+      if (yDoc) {
+        yDoc.transact(() => {
+          yDoc.getMap('langs').delete(id);
+          const ytext = yDoc.getText(id);
+          if (ytext.length > 0) {
+            ytext.delete(0, ytext.length);
+          }
+        });
+      }
+      const io = getIO();
+      if (io) {
+        io.to(`app:${fileData.roomId}`).emit('room:file-deleted', { roomId: fileData.roomId, fileId: id });
+      }
+    }
+
     return res.json({ ok: true, id });
   } catch (error) {
     next(error);
