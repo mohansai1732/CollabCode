@@ -34,12 +34,14 @@ import { useChatSocket } from '@/hooks/useChatSocket';
 import { useVisibilityPolling } from '@/hooks/useVisibilityPolling';
 import { getLanguageOption, LANGUAGE_OPTIONS, getLanguageBoilerplate } from '@/utils/languages';
 import {
+  clearCachedPreview,
   detectLangFromFilename,
   findReactEntryFile,
   formatCountdown,
   NON_EXECUTABLE_LANGS,
   REACT_ENTRY_CANDIDATES,
   readCachedPreview,
+  sanitizeServerPath,
   SERVER_ENTRY_CANDIDATES,
   writeCachedPreview,
 } from '@/utils/previewHelpers';
@@ -562,6 +564,7 @@ export default function EditorWorkspace() {
     });
     setHasAccess(false);
     setIsMuted(false);
+    clearCachedPreview(roomId);
   }, [roomId, room?.ownerName]);
 
   // Host action: Toggle Mute / Unmute
@@ -1429,25 +1432,29 @@ export default function EditorWorkspace() {
     }
   };
 
+  // Opens or reuses a dedicated preview tab per room so editing never closes Preview.
+  const openPreviewTab = (url) => {
+    const previewTab = window.open(url, `collabcode-preview-${roomId}`);
+    if (previewTab) {
+      try {
+        previewTab.opener = null;
+      } catch {
+        // ignore cross-origin restrictions
+      }
+      previewTab.focus();
+    }
+  };
+
   const handleOpenServerPreview = (routePath) => {
-    const clean = (routePath || serverReqPath || '/').trim() || '/';
-    const normalized = clean.startsWith('/') ? clean : `/${clean}`;
+    const normalized = sanitizeServerPath(routePath || serverReqPath || '/');
     writeCachedPreview(roomId, {
       serverPreviewPath: normalized,
       previewMode: 'server',
     });
-    navigate(`/preview/${roomId}?mode=server`, {
-      state: {
-        previewHtml,
-        entryFile: lastPreviewEntryRef.current,
-        previewMode: 'server',
-        serverPreviewPath: normalized,
-        serverState,
-      },
-    });
+    openPreviewTab(`/preview/${roomId}?mode=server`);
   };
 
-  const handleOpenPreviewPage = async () => {
+  const handleOpenPreviewPage = () => {
     if (!roomId) return;
 
     if (activeFile && editorRef.current) {
@@ -1465,8 +1472,23 @@ export default function EditorWorkspace() {
       activeLanguage === 'css' ||
       activeLanguage === 'json';
 
-    if (hasReactProjectFile && (previewDirtyRef.current || !previewHtml) && (activeIsReactContext || !serverState?.running)) {
-      await handleRun({ openPreview: true });
+    const needsReactBuild =
+      hasReactProjectFile &&
+      (previewDirtyRef.current || !previewHtml) &&
+      (activeIsReactContext || !serverState?.running);
+
+    if (needsReactBuild) {
+      if (previewHtml) {
+        writeCachedPreview(roomId, {
+          previewHtml,
+          entryFile: lastPreviewEntryRef.current,
+          previewMode: 'react',
+        });
+      }
+      // Open/focus synchronously within the click gesture so popup blockers allow it.
+      // handleRun broadcasts the fresh bundle straight into the open Preview tab.
+      openPreviewTab(`/preview/${roomId}`);
+      void handleRun({ openPreview: false });
       return;
     }
 
@@ -1476,14 +1498,7 @@ export default function EditorWorkspace() {
         entryFile: lastPreviewEntryRef.current,
         previewMode: 'react',
       });
-      navigate(`/preview/${roomId}`, {
-        state: {
-          previewHtml,
-          entryFile: lastPreviewEntryRef.current,
-          previewMode: 'react',
-          serverState,
-        },
-      });
+      openPreviewTab(`/preview/${roomId}`);
       return;
     }
 
@@ -1493,7 +1508,8 @@ export default function EditorWorkspace() {
     }
 
     if (hasReactProjectFile) {
-      await handleRun({ openPreview: true });
+      openPreviewTab(`/preview/${roomId}`);
+      void handleRun({ openPreview: false });
     }
   };
 
@@ -1563,14 +1579,7 @@ export default function EditorWorkspace() {
       applyExecutionResult(response, targetFile.filename);
 
       if (openPreview && response?.isReactPreview && response?.previewHtml) {
-        navigate(`/preview/${roomId}`, {
-          state: {
-            previewHtml: response.previewHtml,
-            entryFile: targetFile.filename,
-            previewMode: 'react',
-            serverState,
-          },
-        });
+        openPreviewTab(`/preview/${roomId}`);
       }
     } catch (e) {
       console.error('Run error:', e);
@@ -1671,7 +1680,7 @@ export default function EditorWorkspace() {
                 <div className="flex justify-between text-sm">
                   <span className="text-[#737373]">Host:</span>
                   <span className="text-[#262626] font-medium font-mono text-xs">
-                    {room.ownerName && room.ownerName !== 'Unknown' ? room.ownerName : room.ownerId}
+                    {room.ownerName && room.ownerName !== 'Unknown' ? room.ownerName : 'Host'}
                   </span>
                 </div>
               </div>
@@ -1882,7 +1891,7 @@ export default function EditorWorkspace() {
               size="sm"
               onClick={handleOpenPreviewPage}
               disabled={running || serverLoading}
-              title="Open full-page preview in CollabCode"
+              title="Open preview in a separate browser tab"
               className="gap-1.5 bg-[#ffffff] text-[#262626] border-[#d4d4d8] hover:bg-[#e7e7ec]"
             >
               <Eye className="w-3.5 h-3.5" />
@@ -2298,18 +2307,6 @@ export default function EditorWorkspace() {
             <div className="absolute inset-0 w-full h-full overflow-y-auto p-4 bg-[#f7f7f8] font-mono text-sm custom-scrollbar flex flex-col gap-3">
               {outputErr && <pre className="text-[#dc2626] whitespace-pre-wrap">{outputErr}</pre>}
               {output && <pre className="text-[#262626] whitespace-pre-wrap">{output}</pre>}
-              {previewHtml && !outputErr && (activeLanguage === 'react' || activeLanguage === 'tsx' || hasReactProjectFile) && (
-                <div>
-                  <button
-                    type="button"
-                    onClick={handleOpenPreviewPage}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#262626] hover:bg-[#3f3f46] text-white text-xs font-sans font-medium cursor-pointer"
-                  >
-                    <Eye className="w-3.5 h-3.5" />
-                    Open Preview Page
-                  </button>
-                </div>
-              )}
               {!output && !outputErr && <p className="text-[#9a9aa0] italic">Ready to run code...</p>}
             </div>
           )}

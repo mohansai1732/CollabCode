@@ -60,7 +60,7 @@ export default function JoinRoomPage() {
       canonicalRoomIdRef.current = targetRoomId;
       setRoom(roomData);
 
-      if (roomData.ownerId === userId) {
+      if (roomData.isOwner || (roomData.ownerId && roomData.ownerId === userId)) {
         navigate(`/editor/${targetRoomId}`, { replace: true });
         return;
       }

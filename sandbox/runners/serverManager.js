@@ -1,6 +1,5 @@
 import fs from 'fs/promises';
 import net from 'net';
-import os from 'os';
 import path from 'path';
 import http from 'http';
 import { spawn } from 'child_process';
@@ -9,18 +8,22 @@ import * as esbuild from 'esbuild';
 import {
   IS_WINDOWS,
   SANDBOX_NODE_MODULES,
-  hasSandboxUser,
+  acquireSandboxSlot,
+  buildLimitedCommand,
+  chownRecursive,
   normalizeWorkspacePath,
+  prepareIsolatedRunDir,
   terminateProcessTree,
 } from './executeCode.js';
 
-export const MAX_SERVER_LIFETIME_MS = 10 * 60 * 1000; // 10 minutes max
+export const MAX_SERVER_LIFETIME_MS = 10 * 60 * 1000;
 const STARTUP_WAIT_MS = 4500;
 const MAX_LOG_CHARS = 32 * 1024;
 const MAX_SYNC_TXT_FILES = 20;
 const MAX_SYNC_TXT_BYTES = 100 * 1024;
+const MAX_ACTIVE_SERVERS = Math.max(1, Number(process.env.MAX_ACTIVE_SERVERS) || 12);
+const SERVER_MAX_OLD_SPACE_MB = 192;
 
-// Active persistent Node/Express servers keyed by serverId
 const activeServers = new Map();
 const roomToServerId = new Map();
 
@@ -53,9 +56,7 @@ function waitForPortOpen(port, timeoutMs = STARTUP_WAIT_MS, childProc) {
 
     const attempt = () => {
       if (done) return;
-      if (childProc && childProc.exitCode !== null) {
-        return finish(false);
-      }
+      if (childProc && childProc.exitCode !== null) return finish(false);
       const socket = net.connect({ host: '127.0.0.1', port });
       socket.once('connect', () => {
         socket.destroy();
@@ -63,11 +64,8 @@ function waitForPortOpen(port, timeoutMs = STARTUP_WAIT_MS, childProc) {
       });
       socket.once('error', () => {
         socket.destroy();
-        if (Date.now() >= deadline) {
-          finish(false);
-        } else {
-          setTimeout(attempt, 120);
-        }
+        if (Date.now() >= deadline) finish(false);
+        else setTimeout(attempt, 120);
       });
     };
 
@@ -90,7 +88,8 @@ async function prepareWorkspaceFiles({ realRunDir, files, entryFile, code }) {
   rawEntries.set(safeEntry, code);
 
   for (const [relPath, fileContent] of rawEntries.entries()) {
-    const absPath = path.join(realRunDir, relPath);
+    const absPath = path.resolve(realRunDir, relPath);
+    if (absPath !== realRunDir && !absPath.startsWith(realRunDir + path.sep)) continue;
     await fs.mkdir(path.dirname(absPath), { recursive: true });
 
     const ext = path.extname(relPath).toLowerCase();
@@ -194,7 +193,6 @@ async function cleanupServerEntry(serverId, reason = 'stopped') {
     terminateProcessTree(entry.child, entry.child.pid);
   }
 
-  // Capture any final .txt file updates before deleting the temp run directory
   if (entry.running) {
     const finalChanges = await collectChangedTxtFiles(entry);
     if (finalChanges.length > 0) {
@@ -209,12 +207,9 @@ async function cleanupServerEntry(serverId, reason = 'stopped') {
     roomToServerId.delete(entry.roomId);
   }
 
-  // Keep status briefly if expired/crashed, or delete directory cleanly
-  try {
-    await fs.rm(entry.runDir, { recursive: true, force: true });
-  } catch {
-    // ignore cleanup error
-  }
+  await fs.rm(entry.runDir, { recursive: true, force: true }).catch(() => {});
+  entry.slot?.release();
+  entry.slot = null;
 
   return entry;
 }
@@ -244,145 +239,151 @@ export async function startNodeServer({ roomId, entryFile = 'server.js', code, f
     throw err;
   }
 
-  // Stop any prior active server for this room so ports/resources stay clean
   if (roomId && roomToServerId.has(roomId)) {
     const prevId = roomToServerId.get(roomId);
     await stopNodeServer(prevId, 'replaced');
   }
 
-  const serverId = uuidv4();
-  const runsParentDir = path.join(os.tmpdir(), 'collabcode_servers');
-  const runDir = path.join(runsParentDir, serverId);
-  await fs.mkdir(runDir, { recursive: true });
-
-  if (!IS_WINDOWS) {
-    try {
-      await fs.chmod(runsParentDir, 0o777);
-      await fs.chmod(runDir, 0o777);
-    } catch {
-      // ignore
-    }
+  const runningCount = Array.from(activeServers.values()).filter((s) => s.running).length;
+  if (runningCount >= MAX_ACTIVE_SERVERS) {
+    const err = new Error('Sandbox server capacity reached. Stop an existing server and try again.');
+    err.status = 503;
+    throw err;
   }
 
-  const realRunDir = await fs.realpath(runDir);
-  let safeEntry;
-  let initialTxtSnapshots;
+  const slot = acquireSandboxSlot();
+  if (!slot) {
+    const err = new Error('Sandbox is currently at capacity. Please retry shortly.');
+    err.status = 503;
+    throw err;
+  }
+
+  const serverId = uuidv4();
+  let runDir = null;
+
   try {
-    ({ safeEntry, initialTxtSnapshots } = await prepareWorkspaceFiles({ realRunDir, files, entryFile, code }));
-  } catch (compileErr) {
-    await fs.rm(runDir, { recursive: true, force: true }).catch(() => {});
-    const msg = Array.isArray(compileErr?.errors) && compileErr.errors.length > 0
-      ? compileErr.errors.map((e) => {
+    runDir = await prepareIsolatedRunDir('collabcode_servers', serverId, slot);
+    const realRunDir = await fs.realpath(runDir);
+
+    let safeEntry;
+    let initialTxtSnapshots;
+    try {
+      ({ safeEntry, initialTxtSnapshots } = await prepareWorkspaceFiles({ realRunDir, files, entryFile, code }));
+    } catch (compileErr) {
+      await fs.rm(runDir, { recursive: true, force: true }).catch(() => {});
+      slot.release();
+      const msg = Array.isArray(compileErr?.errors) && compileErr.errors.length > 0
+        ? compileErr.errors.map((e) => {
           const loc = e.location ? `${e.location.file}:${e.location.line}:${e.location.column}: ` : '';
           return `${loc}${e.text}`;
         }).join('\n')
-      : (compileErr?.message || 'Compilation failed');
-    return { compileError: msg, exitCode: 1, running: false };
-  }
-
-  const allocatedPort = await allocateLoopbackPort();
-  const bootstrapPath = path.join(realRunDir, '_collabcode_server_bootstrap.cjs');
-  const entryTargetPath = path.join(realRunDir, safeEntry);
-
-  const bootstrapCode = [
-    `const net = require('net');`,
-    `const Module = require('module');`,
-    `process.env.NODE_PATH = ${JSON.stringify(SANDBOX_NODE_MODULES)};`,
-    `process.env.PORT = ${JSON.stringify(String(allocatedPort))};`,
-    `Module._initPaths();`,
-    `const ALLOCATED_PORT = ${allocatedPort};`,
-    `const origListen = net.Server.prototype.listen;`,
-    `net.Server.prototype.listen = function (...args) {`,
-    `  if (args.length > 0 && typeof args[0] === 'object' && args[0] !== null) {`,
-    `    args[0] = { ...args[0], port: ALLOCATED_PORT, host: '127.0.0.1' };`,
-    `  } else {`,
-    `    const cb = args.find((a) => typeof a === 'function');`,
-    `    args = cb ? [ALLOCATED_PORT, '127.0.0.1', cb] : [ALLOCATED_PORT, '127.0.0.1'];`,
-    `  }`,
-    `  return origListen.apply(this, args);`,
-    `};`,
-    `require(${JSON.stringify(entryTargetPath)});`,
-  ].join('\n');
-
-  await fs.writeFile(bootstrapPath, bootstrapCode, 'utf8');
-
-  let finalCommand = 'node';
-  let finalArgs = [bootstrapPath];
-  if (!IS_WINDOWS && hasSandboxUser) {
-    const fullCmd = [finalCommand, ...finalArgs].map((a) => `'${a.replace(/'/g, "'\\''")}'`).join(' ');
-    finalCommand = 'su';
-    finalArgs = ['-s', '/bin/sh', 'sandbox_user', '-c', fullCmd];
-  }
-
-  const child = spawn(finalCommand, finalArgs, {
-    cwd: realRunDir,
-    detached: !IS_WINDOWS,
-    env: {
-      PATH: process.env.PATH || '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
-      LANG: 'en_US.UTF-8',
-      LC_ALL: 'en_US.UTF-8',
-      NODE_ENV: 'development',
-      PORT: String(allocatedPort),
-    },
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-
-  const startedAt = Date.now();
-  const expiresAt = startedAt + MAX_SERVER_LIFETIME_MS;
-  const entry = {
-    serverId,
-    roomId: roomId || null,
-    entryFile: safeEntry,
-    port: allocatedPort,
-    runDir: realRunDir,
-    child,
-    startedAt,
-    expiresAt,
-    running: true,
-    logs: '',
-    exitCode: null,
-    stopReason: null,
-    ttlTimer: null,
-    syncedTxtSnapshots: initialTxtSnapshots,
-    pendingFinalTxtFiles: [],
-  };
-
-  activeServers.set(serverId, entry);
-  if (roomId) {
-    roomToServerId.set(roomId, serverId);
-  }
-
-  child.stdout?.on('data', (chunk) => appendLog(entry, chunk.toString()));
-  child.stderr?.on('data', (chunk) => appendLog(entry, chunk.toString()));
-  child.on('close', async (codeVal) => {
-    entry.exitCode = codeVal;
-    if (entry.running) {
-      await cleanupServerEntry(serverId, codeVal === 0 ? 'exited' : 'crashed');
+        : (compileErr?.message || 'Compilation failed');
+      return { compileError: msg, exitCode: 1, running: false };
     }
-  });
 
-  entry.ttlTimer = setTimeout(async () => {
-    appendLog(entry, '\n[CollabCode Sandbox] Server reached 10-minute maximum runtime and was stopped.\n');
-    await cleanupServerEntry(serverId, 'expired');
-  }, MAX_SERVER_LIFETIME_MS);
+    const allocatedPort = await allocateLoopbackPort();
+    const bootstrapPath = path.join(realRunDir, '_collabcode_server_bootstrap.cjs');
+    const entryTargetPath = path.resolve(realRunDir, safeEntry);
 
-  const bound = await waitForPortOpen(allocatedPort, STARTUP_WAIT_MS, child);
-  if (!bound || !entry.running || child.exitCode !== null) {
-    const crashLogs = entry.logs || 'Server exited before listening on a port. Ensure app.listen(...) or server.listen(...) is called.';
-    await cleanupServerEntry(serverId, 'startup_failed');
-    activeServers.delete(serverId);
-    return {
-      running: false,
-      exitCode: entry.exitCode ?? 1,
-      stderr: crashLogs,
+    const bootstrapCode = [
+      `const net = require('net');`,
+      `const Module = require('module');`,
+      `process.env.NODE_PATH = ${JSON.stringify(SANDBOX_NODE_MODULES)};`,
+      `process.env.PORT = ${JSON.stringify(String(allocatedPort))};`,
+      `Module._initPaths();`,
+      `const ALLOCATED_PORT = ${allocatedPort};`,
+      `const origListen = net.Server.prototype.listen;`,
+      `net.Server.prototype.listen = function (...args) {`,
+      `  if (args.length > 0 && typeof args[0] === 'object' && args[0] !== null) {`,
+      `    args[0] = { ...args[0], port: ALLOCATED_PORT, host: '127.0.0.1' };`,
+      `  } else {`,
+      `    const cb = args.find((a) => typeof a === 'function');`,
+      `    args = cb ? [ALLOCATED_PORT, '127.0.0.1', cb] : [ALLOCATED_PORT, '127.0.0.1'];`,
+      `  }`,
+      `  return origListen.apply(this, args);`,
+      `};`,
+      `require(${JSON.stringify(entryTargetPath)});`,
+    ].join('\n');
+
+    await fs.writeFile(bootstrapPath, bootstrapCode, 'utf8');
+    await chownRecursive(realRunDir, slot.uid, slot.gid);
+
+    const limited = buildLimitedCommand('node', [bootstrapPath]);
+    const child = spawn(limited.command, limited.args, {
+      cwd: realRunDir,
+      detached: !IS_WINDOWS,
+      env: {
+        PATH: process.env.PATH || '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+        LANG: 'en_US.UTF-8',
+        LC_ALL: 'en_US.UTF-8',
+        NODE_ENV: 'development',
+        NODE_OPTIONS: `--max-old-space-size=${SERVER_MAX_OLD_SPACE_MB}`,
+        PORT: String(allocatedPort),
+        TMPDIR: realRunDir,
+        HOME: realRunDir,
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+      ...(slot.uid !== null && slot.gid !== null ? { uid: slot.uid, gid: slot.gid } : {}),
+    });
+
+    const startedAt = Date.now();
+    const expiresAt = startedAt + MAX_SERVER_LIFETIME_MS;
+    const entry = {
+      serverId,
+      roomId: roomId || null,
+      entryFile: safeEntry,
+      port: allocatedPort,
+      runDir: realRunDir,
+      slot,
+      child,
+      startedAt,
+      expiresAt,
+      running: true,
+      logs: '',
+      exitCode: null,
+      stopReason: null,
+      ttlTimer: null,
+      syncedTxtSnapshots: initialTxtSnapshots,
+      pendingFinalTxtFiles: [],
     };
-  }
 
-  const initialFiles = await collectChangedTxtFiles(entry);
-  return {
-    ...formatStatus(entry),
-    changedTxtFiles: initialFiles,
-  };
+    activeServers.set(serverId, entry);
+    if (roomId) {
+      roomToServerId.set(roomId, serverId);
+    }
+
+    child.stdout?.on('data', (chunk) => appendLog(entry, chunk.toString()));
+    child.stderr?.on('data', (chunk) => appendLog(entry, chunk.toString()));
+    child.on('close', async (codeVal) => {
+      entry.exitCode = codeVal;
+      if (entry.running) {
+        await cleanupServerEntry(serverId, codeVal === 0 ? 'exited' : 'crashed');
+      }
+    });
+
+    entry.ttlTimer = setTimeout(async () => {
+      appendLog(entry, '\n[CollabCode Sandbox] Server reached 10-minute maximum runtime and was stopped.\n');
+      await cleanupServerEntry(serverId, 'expired');
+    }, MAX_SERVER_LIFETIME_MS);
+    entry.ttlTimer.unref?.();
+
+    const bound = await waitForPortOpen(allocatedPort, STARTUP_WAIT_MS, child);
+    if (!bound || !entry.running || child.exitCode !== null) {
+      const crashLogs = entry.logs || 'Server exited before listening on a port. Ensure app.listen(...) or server.listen(...) is called.';
+      await cleanupServerEntry(serverId, 'startup_failed');
+      activeServers.delete(serverId);
+      return { running: false, exitCode: entry.exitCode ?? 1, stderr: crashLogs };
+    }
+
+    const initialFiles = await collectChangedTxtFiles(entry);
+    return { ...formatStatus(entry), changedTxtFiles: initialFiles };
+  } catch (err) {
+    if (runDir && !activeServers.has(serverId)) {
+      await fs.rm(runDir, { recursive: true, force: true }).catch(() => {});
+      slot.release();
+    }
+    throw err;
+  }
 }
 
 export async function stopNodeServer(serverId, reason = 'stopped') {
@@ -403,7 +404,6 @@ export async function getServerStatus(serverId) {
   const changedTxtFiles = await collectChangedTxtFiles(entry);
   const status = formatStatus(entry);
   if (!entry.running) {
-    // Allow one status read after crash/expiry, then prune
     activeServers.delete(serverId);
   }
   return { ...status, changedTxtFiles };
@@ -437,6 +437,7 @@ export function proxyToServer({ serverId, targetPath = '/', req, res }) {
   delete forwardHeaders.connection;
   delete forwardHeaders['content-length'];
   delete forwardHeaders['x-sandbox-secret'];
+  delete forwardHeaders.authorization;
 
   let payloadBuffer = null;
   if (!['GET', 'HEAD'].includes(req.method) && req.body !== undefined) {
@@ -465,7 +466,8 @@ export function proxyToServer({ serverId, targetPath = '/', req, res }) {
     (proxyRes) => {
       res.status(proxyRes.statusCode || 200);
       for (const [k, v] of Object.entries(proxyRes.headers)) {
-        if (k.toLowerCase() === 'transfer-encoding' || k.toLowerCase() === 'connection') continue;
+        const lower = k.toLowerCase();
+        if (lower === 'transfer-encoding' || lower === 'connection') continue;
         if (v !== undefined) res.setHeader(k, v);
       }
       proxyRes.pipe(res);

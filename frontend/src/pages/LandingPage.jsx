@@ -11,9 +11,17 @@ export default function LandingPage() {
   const navigate = useNavigate();
 
   const rawRedirect = searchParams.get('redirect_url');
-  const safeRedirect = rawRedirect && rawRedirect.startsWith('/') && !rawRedirect.startsWith('//')
-    ? rawRedirect
-    : null;
+  let safeRedirect = null;
+  if (rawRedirect && rawRedirect.startsWith('/') && !rawRedirect.startsWith('//') && !rawRedirect.startsWith('/\\')) {
+    try {
+      const parsed = new URL(rawRedirect, window.location.origin);
+      if (parsed.origin === window.location.origin) {
+        safeRedirect = `${parsed.pathname}${parsed.search}${parsed.hash}`;
+      }
+    } catch {
+      safeRedirect = null;
+    }
+  }
 
   useEffect(() => {
     if (isLoaded && isSignedIn && safeRedirect) {
@@ -134,12 +142,6 @@ export default function LandingPage() {
             <span className="sr-only">Code example showing a React Hero component</span>
             <div className="bg-[#ffffff] border border-[#e2e2e6] rounded-xl overflow-hidden" aria-hidden="true">
               <div className="flex items-center gap-2 px-4 py-3 border-b border-[#e2e2e6] bg-[#f4f4f6]">
-                <div className="flex gap-1.5">
-                  <div className="w-3 h-3 rounded-full bg-[#ef4444]"></div>
-                  <div className="w-3 h-3 rounded-full bg-[#f59e0b]"></div>
-                  <div className="w-3 h-3 rounded-full bg-[#16a34a]"></div>
-                </div>
-
                 <span className="text-sm text-[#737373] ml-4">App.tsx</span>
               </div>
               <div className="p-6 text-left font-mono text-sm">

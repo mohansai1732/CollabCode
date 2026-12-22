@@ -1,33 +1,21 @@
 import { db } from '../config/firebaseAdmin.js';
-import { isMember } from './roomController.js';
-import { getIO, getYSocketIO } from '../sockets/socketManager.js';
+import { isRoomMember, getIO, getYSocketIO } from '../sockets/socketManager.js';
+import {
+  EXT_TO_LANG,
+  MAX_FILE_CONTENT_BYTES,
+  MAX_ROOM_FILES,
+  isValidLanguage,
+  validId,
+} from '../utils/validation.js';
 
 function valid(value) {
   return typeof value === 'string' && value.trim().length > 0;
 }
 
-const EXT_TO_LANG = {
-  js: 'javascript',
-  jsx: 'react',
-  ts: 'typescript',
-  tsx: 'tsx',
-  css: 'css',
-  json: 'json',
-  py: 'python',
-  java: 'java',
-  c: 'c',
-  cpp: 'cpp',
-  cc: 'cpp',
-  cxx: 'cpp',
-  h: 'c',
-  hpp: 'cpp',
-  txt: 'text',
-};
-
 export function normalizeSafeFilename(rawName) {
   if (typeof rawName !== 'string') return { error: 'Filename is required.' };
   const cleaned = rawName.trim().replace(/\\/g, '/').replace(/^\.\//, '');
-  if (!cleaned || cleaned.startsWith('/') || cleaned.includes('\0') || cleaned.includes(':')) {
+  if (!cleaned || cleaned.length > 260 || cleaned.startsWith('/') || cleaned.includes('\0') || cleaned.includes(':')) {
     return { error: 'Invalid file path.' };
   }
   const segments = cleaned.split('/');
@@ -38,21 +26,23 @@ export function normalizeSafeFilename(rawName) {
   const parts = baseName.split('.');
   if (parts.length < 2 || !parts[parts.length - 1].trim()) {
     return {
-      error: 'Please include a valid file extension (e.g. App.jsx, styles.css, script.js, notes.txt).'
+      error: 'Please include a valid file extension (e.g. App.jsx, styles.css, script.js, notes.txt).',
     };
   }
   const ext = parts[parts.length - 1].trim().toLowerCase();
   const allowedExtensions = Object.keys(EXT_TO_LANG);
   if (!allowedExtensions.includes(ext)) {
     return {
-      error: `Extension .${ext} is not supported. Supported extensions: ${allowedExtensions.map(e => '.' + e).join(', ')}`
+      error: `Extension .${ext} is not supported. Supported extensions: ${allowedExtensions.map((e) => '.' + e).join(', ')}`,
     };
   }
   return { filename: cleaned, ext };
 }
 
 function detectLanguage(filename, explicitLang) {
-  if (explicitLang && explicitLang !== 'auto') return explicitLang;
+  if (explicitLang && explicitLang !== 'auto' && isValidLanguage(explicitLang)) {
+    return explicitLang.trim().toLowerCase();
+  }
   if (!filename) return 'javascript';
   const parts = filename.split('.');
   if (parts.length > 1) {
@@ -65,8 +55,8 @@ function detectLanguage(filename, explicitLang) {
 export async function listFiles(req, res, next) {
   try {
     const { roomId } = req.query;
-    if (!valid(roomId)) {
-      return res.status(400).json({ message: 'roomId query parameter is required.' });
+    if (!validId(roomId)) {
+      return res.status(400).json({ message: 'Valid roomId query parameter is required.' });
     }
 
     let roomDoc = await db.collection('rooms').doc(roomId).get();
@@ -88,14 +78,13 @@ export async function listFiles(req, res, next) {
       return res.status(404).json({ message: 'Room not found.' });
     }
     const roomData = roomDoc.data();
-    if (!isMember(roomData, req.userId)) {
+    if (!isRoomMember(roomData, req.userId)) {
       return res.status(403).json({ message: 'You are not a member of this room.' });
     }
 
     const snapshot = await db.collection('files').where('roomId', '==', actualRoomId).get();
 
     if (snapshot.empty) {
-      // Create initial default file for room if none exist
       let defaultLang = 'javascript';
       let defaultFilename = 'main.js';
 
@@ -116,15 +105,12 @@ export async function listFiles(req, res, next) {
         } else if (['java', 'java11', 'javalatest'].includes(rLang)) {
           defaultLang = 'java';
           defaultFilename = 'Main.java';
-        } else {
-          defaultLang = 'javascript';
-          defaultFilename = 'main.js';
         }
       }
 
       const fileRef = db.collection('files').doc();
       const initialFile = {
-        roomId,
+        roomId: actualRoomId,
         filename: defaultFilename,
         language: defaultLang,
         content: '',
@@ -136,13 +122,8 @@ export async function listFiles(req, res, next) {
       return res.json({ files: [{ id: fileRef.id, ...initialFile }] });
     }
 
-    const files = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
-    // Sort in memory by createdAt ascending so the primary file is first
-    files.sort((a, b) => {
-      const timeA = new Date(a.createdAt || 0).getTime();
-      const timeB = new Date(b.createdAt || 0).getTime();
-      return timeA - timeB;
-    });
+    const files = snapshot.docs.map((doc) => ({ id: doc.id, ...doc.data() }));
+    files.sort((a, b) => new Date(a.createdAt || 0).getTime() - new Date(b.createdAt || 0).getTime());
 
     return res.json({ files });
   } catch (error) {
@@ -152,17 +133,25 @@ export async function listFiles(req, res, next) {
 
 export async function createFile(req, res, next) {
   try {
-    const { roomId, filename, language, content } = req.body;
-    if (!valid(roomId) || !valid(filename)) {
-      return res.status(400).json({ message: 'roomId and filename are required.' });
+    const { roomId, filename, language, content } = req.body || {};
+    if (!validId(roomId) || !valid(filename)) {
+      return res.status(400).json({ message: 'Valid roomId and filename are required.' });
+    }
+    if (content !== undefined && typeof content !== 'string') {
+      return res.status(400).json({ message: 'File content must be a string.' });
+    }
+    if (typeof content === 'string' && Buffer.byteLength(content, 'utf8') > MAX_FILE_CONTENT_BYTES) {
+      return res.status(413).json({ message: `File content exceeds maximum size of ${MAX_FILE_CONTENT_BYTES} bytes.` });
+    }
+    if (language !== undefined && language !== 'auto' && !isValidLanguage(language)) {
+      return res.status(400).json({ message: 'Unsupported file language.' });
     }
 
     const roomDoc = await db.collection('rooms').doc(roomId).get();
     if (!roomDoc.exists) {
       return res.status(404).json({ message: 'Room not found.' });
     }
-    const roomData = roomDoc.data();
-    if (!isMember(roomData, req.userId)) {
+    if (!isRoomMember(roomDoc.data(), req.userId)) {
       return res.status(403).json({ message: 'You are not a member of this room.' });
     }
 
@@ -171,13 +160,11 @@ export async function createFile(req, res, next) {
       return res.status(400).json({ message: nameError });
     }
 
-    // Check for duplicate filename in same room
-    const existing = await db.collection('files')
-      .where('roomId', '==', roomId)
-      .where('filename', '==', cleanFilename)
-      .get();
-
-    if (!existing.empty) {
+    const roomFiles = await db.collection('files').where('roomId', '==', roomId).get();
+    if (roomFiles.size >= MAX_ROOM_FILES) {
+      return res.status(400).json({ message: `Room file limit reached (max ${MAX_ROOM_FILES} files).` });
+    }
+    if (roomFiles.docs.some((doc) => doc.data()?.filename === cleanFilename)) {
       return res.status(400).json({ message: `A file named "${cleanFilename}" already exists in this room.` });
     }
 
@@ -223,27 +210,41 @@ export async function createFile(req, res, next) {
 export async function updateFile(req, res, next) {
   try {
     const { id } = req.params;
-    const { roomId, filename, language, content } = req.body;
+    const { roomId, filename, language, content } = req.body || {};
 
-    if (!valid(id)) {
-      return res.status(400).json({ message: 'File id is required.' });
+    if (!validId(id)) {
+      return res.status(400).json({ message: 'Valid file id is required.' });
+    }
+    if (content !== undefined && typeof content !== 'string') {
+      return res.status(400).json({ message: 'File content must be a string.' });
+    }
+    if (typeof content === 'string' && Buffer.byteLength(content, 'utf8') > MAX_FILE_CONTENT_BYTES) {
+      return res.status(413).json({ message: `File content exceeds maximum size of ${MAX_FILE_CONTENT_BYTES} bytes.` });
+    }
+    if (language !== undefined && !isValidLanguage(language)) {
+      return res.status(400).json({ message: 'Unsupported file language.' });
     }
 
     const ref = db.collection('files').doc(id);
     const doc = await ref.get();
-
     if (!doc.exists) {
       return res.status(404).json({ message: 'File not found.' });
     }
 
-    const existingData = doc.data();
-    const targetRoomId = roomId || existingData.roomId;
+    const existingData = doc.data() || {};
+    const ownerRoomId = existingData.roomId;
 
-    if (targetRoomId) {
-      const roomDoc = await db.collection('rooms').doc(targetRoomId).get();
-      if (!roomDoc.exists || !isMember(roomDoc.data(), req.userId)) {
-        return res.status(403).json({ message: 'You are not authorized to update files in this room.' });
-      }
+    // Always authorize against the file's persisted roomId (never client-supplied roomId).
+    if (!validId(ownerRoomId)) {
+      return res.status(403).json({ message: 'File is not associated with a valid room.' });
+    }
+    if (roomId !== undefined && roomId !== ownerRoomId) {
+      return res.status(403).json({ message: 'File does not belong to the specified room.' });
+    }
+
+    const roomDoc = await db.collection('rooms').doc(ownerRoomId).get();
+    if (!roomDoc.exists || !isRoomMember(roomDoc.data(), req.userId)) {
+      return res.status(403).json({ message: 'You are not authorized to update files in this room.' });
     }
 
     const update = { updatedAt: new Date().toISOString() };
@@ -254,10 +255,9 @@ export async function updateFile(req, res, next) {
         return res.status(400).json({ message: nameError });
       }
 
-      // If renaming, check for conflict
-      if (cleanFilename !== existingData.filename && targetRoomId) {
+      if (cleanFilename !== existingData.filename) {
         const dup = await db.collection('files')
-          .where('roomId', '==', targetRoomId)
+          .where('roomId', '==', ownerRoomId)
           .where('filename', '==', cleanFilename)
           .get();
 
@@ -273,7 +273,7 @@ export async function updateFile(req, res, next) {
     }
 
     if (language !== undefined) {
-      update.language = language;
+      update.language = language.trim().toLowerCase();
     }
 
     if (content !== undefined) {
@@ -284,9 +284,9 @@ export async function updateFile(req, res, next) {
     const updatedDoc = await ref.get();
     const updatedFile = { id: updatedDoc.id, ...updatedDoc.data() };
 
-    if (targetRoomId && (update.filename !== undefined || update.language !== undefined)) {
+    if (update.filename !== undefined || update.language !== undefined) {
       const yio = getYSocketIO();
-      const yDoc = yio?.documents?.get(targetRoomId);
+      const yDoc = yio?.documents?.get(ownerRoomId);
       if (yDoc && updatedFile.language) {
         yDoc.transact(() => {
           yDoc.getMap('langs').set(updatedFile.id, updatedFile.language);
@@ -294,7 +294,7 @@ export async function updateFile(req, res, next) {
       }
       const io = getIO();
       if (io) {
-        io.to(`app:${targetRoomId}`).emit('room:file-updated', { roomId: targetRoomId, file: updatedFile });
+        io.to(`app:${ownerRoomId}`).emit('room:file-updated', { roomId: ownerRoomId, file: updatedFile });
       }
     }
 
@@ -307,43 +307,43 @@ export async function updateFile(req, res, next) {
 export async function deleteFile(req, res, next) {
   try {
     const { id } = req.params;
-    if (!valid(id)) {
-      return res.status(400).json({ message: 'File id is required.' });
+    if (!validId(id)) {
+      return res.status(400).json({ message: 'Valid file id is required.' });
     }
 
     const ref = db.collection('files').doc(id);
     const doc = await ref.get();
-
     if (!doc.exists) {
       return res.status(404).json({ message: 'File not found.' });
     }
 
-    const fileData = doc.data();
-    if (fileData.roomId) {
-      const roomDoc = await db.collection('rooms').doc(fileData.roomId).get();
-      if (!roomDoc.exists || !isMember(roomDoc.data(), req.userId)) {
-        return res.status(403).json({ message: 'You are not authorized to delete files in this room.' });
-      }
+    const fileData = doc.data() || {};
+    const ownerRoomId = fileData.roomId;
+    if (!validId(ownerRoomId)) {
+      return res.status(403).json({ message: 'File is not associated with a valid room.' });
+    }
+
+    const roomDoc = await db.collection('rooms').doc(ownerRoomId).get();
+    if (!roomDoc.exists || !isRoomMember(roomDoc.data(), req.userId)) {
+      return res.status(403).json({ message: 'You are not authorized to delete files in this room.' });
     }
 
     await ref.delete();
 
-    if (fileData.roomId) {
-      const yio = getYSocketIO();
-      const yDoc = yio?.documents?.get(fileData.roomId);
-      if (yDoc) {
-        yDoc.transact(() => {
-          yDoc.getMap('langs').delete(id);
-          const ytext = yDoc.getText(id);
-          if (ytext.length > 0) {
-            ytext.delete(0, ytext.length);
-          }
-        });
-      }
-      const io = getIO();
-      if (io) {
-        io.to(`app:${fileData.roomId}`).emit('room:file-deleted', { roomId: fileData.roomId, fileId: id });
-      }
+    const yio = getYSocketIO();
+    const yDoc = yio?.documents?.get(ownerRoomId);
+    if (yDoc) {
+      yDoc.transact(() => {
+        yDoc.getMap('langs').delete(id);
+        const ytext = yDoc.getText(id);
+        if (ytext.length > 0) {
+          ytext.delete(0, ytext.length);
+        }
+      });
+    }
+    const io = getIO();
+    if (io) {
+      io.to(`app:${ownerRoomId}`).emit('room:file-deleted', { roomId: ownerRoomId, fileId: id });
     }
 
     return res.json({ ok: true, id });

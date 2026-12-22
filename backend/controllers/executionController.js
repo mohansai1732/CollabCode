@@ -1,21 +1,42 @@
 import crypto from 'crypto';
 import axios from 'axios';
 import { db } from '../config/firebaseAdmin.js';
-import { isMember } from './roomController.js';
+import { isRoomMember, getIO, getYSocketIO } from '../sockets/socketManager.js';
 import { normalizeSafeFilename } from './fileController.js';
-import { getIO, getYSocketIO } from '../sockets/socketManager.js';
+import {
+  MAX_CODE_LENGTH,
+  MAX_FILE_CONTENT_BYTES,
+  MAX_ROOM_FILES,
+  validId,
+  validProxyToken,
+  validUuid,
+} from '../utils/validation.js';
 
 // Active persistent sandbox servers keyed by roomId and live iframe proxyToken
 const roomServerSessions = new Map();
 const tokenToSession = new Map();
 const roomFileSyncQueue = new Map();
-const MAX_ROOM_FILES = 50;
+
+const BLOCKED_PROXY_RESPONSE_HEADERS = new Set([
+  'transfer-encoding',
+  'connection',
+  'content-length',
+  'x-frame-options',
+  'access-control-allow-origin',
+  'access-control-allow-credentials',
+  'set-cookie',
+  'set-cookie2',
+  'clear-site-data',
+  'content-security-policy',
+  'content-security-policy-report-only',
+  'strict-transport-security',
+]);
 
 function getSandboxConfig(res) {
-  const sandboxBaseUrl = (process.env.SANDBOX_SERVICE_URL || '').replace(/\/+$/, '');
+  const sandboxBaseUrl = (process.env.SANDBOX_SERVICE_URL || '').trim().replace(/\/+$/, '');
   if (!sandboxBaseUrl) {
     console.error('[EXECUTE] SANDBOX_SERVICE_URL is not configured in environment variables');
-    res.status(500).json({
+    res?.status(500).json({
       success: false,
       error: 'SANDBOX_SERVICE_URL is not configured in the environment variables.',
     });
@@ -23,19 +44,23 @@ function getSandboxConfig(res) {
   }
   const headers = {
     'Content-Type': 'application/json',
+    // SANDBOX_API_SECRET remains optional per deployment configuration.
     ...(process.env.SANDBOX_API_SECRET ? { 'x-sandbox-secret': process.env.SANDBOX_API_SECRET } : {}),
   };
   return { sandboxBaseUrl, headers };
 }
 
 async function verifyRoomMembership(roomId, userId, res) {
-  if (!roomId) return true;
+  if (!validId(roomId)) {
+    res.status(400).json({ success: false, error: 'A valid roomId is required.' });
+    return false;
+  }
   const roomDoc = await db.collection('rooms').doc(roomId).get();
   if (!roomDoc.exists) {
     res.status(404).json({ success: false, error: 'Room not found.' });
     return false;
   }
-  if (!isMember(roomDoc.data(), userId)) {
+  if (!isRoomMember(roomDoc.data(), userId)) {
     res.status(403).json({ success: false, error: 'You are not a member of this room.' });
     return false;
   }
@@ -44,21 +69,22 @@ async function verifyRoomMembership(roomId, userId, res) {
 
 function handleSandboxAxiosError(err, res, startTime) {
   const elapsed = Date.now() - startTime;
+  const isProd = process.env.NODE_ENV === 'production';
   console.error(`[EXECUTE] Sandbox request failed after ${elapsed}ms: ${err.message}`);
 
   if (err.code === 'ECONNABORTED') {
     return res.status(504).json({
       success: false,
       error: 'Code execution timed out waiting for sandbox response.',
-      details: err.message,
+      ...(isProd ? {} : { details: err.message }),
     });
   }
 
   if (err.code === 'ECONNREFUSED' || err.code === 'ENOTFOUND') {
     return res.status(503).json({
       success: false,
-      error: 'Code execution service is currently unreachable. Please ensure the sandbox container is active.',
-      details: err.message,
+      error: 'Code execution service is currently unreachable.',
+      ...(isProd ? {} : { details: err.message }),
     });
   }
 
@@ -84,7 +110,7 @@ function handleSandboxAxiosError(err, res, startTime) {
   return res.status(500).json({
     success: false,
     error: 'Failed to communicate with execution sandbox.',
-    details: err.message,
+    ...(isProd ? {} : { details: err.message }),
   });
 }
 
@@ -121,6 +147,24 @@ function clearRoomServerSession(roomId, stopReason = 'stopped') {
   return { ...serializeServerSession(existing, { running: false, stopReason }) };
 }
 
+export async function stopRoomServerForCleanup(roomId) {
+  const session = roomServerSessions.get(roomId);
+  if (!session) return;
+  const cfg = getSandboxConfig(null);
+  if (cfg && validUuid(session.serverId)) {
+    try {
+      await axios.post(
+        `${cfg.sandboxBaseUrl}/server/stop/${encodeURIComponent(session.serverId)}`,
+        {},
+        { timeout: 5000, headers: cfg.headers }
+      );
+    } catch {
+      // ignore stale cleanup errors
+    }
+  }
+  clearRoomServerSession(roomId, 'deleted');
+}
+
 function enqueueRoomSync(roomId, taskFn) {
   const prev = roomFileSyncQueue.get(roomId) || Promise.resolve();
   const next = prev.then(taskFn, taskFn).finally(() => {
@@ -133,7 +177,7 @@ function enqueueRoomSync(roomId, taskFn) {
 }
 
 async function syncChangedTxtFilesToRoom(roomId, changedTxtFiles) {
-  if (!roomId || !Array.isArray(changedTxtFiles) || changedTxtFiles.length === 0) {
+  if (!validId(roomId) || !Array.isArray(changedTxtFiles) || changedTxtFiles.length === 0) {
     return [];
   }
 
@@ -152,6 +196,7 @@ async function syncChangedTxtFilesToRoom(roomId, changedTxtFiles) {
 
     for (const item of changedTxtFiles) {
       if (!item || typeof item.filename !== 'string' || typeof item.content !== 'string') continue;
+      if (Buffer.byteLength(item.content, 'utf8') > MAX_FILE_CONTENT_BYTES) continue;
       const { filename: cleanFilename, ext, error: nameError } = normalizeSafeFilename(item.filename);
       if (nameError || ext !== 'txt') continue;
 
@@ -227,9 +272,9 @@ async function syncChangedTxtFilesToRoom(roomId, changedTxtFiles) {
 }
 
 async function fetchAndSyncServerTxtFiles({ sandboxBaseUrl, headers: sandboxHeaders, serverId, roomId }) {
-  if (!roomId || !serverId || !sandboxBaseUrl) return [];
+  if (!validId(roomId) || !validUuid(serverId) || !sandboxBaseUrl) return [];
   try {
-    const res = await axios.get(`${sandboxBaseUrl}/server/files/${serverId}`, {
+    const res = await axios.get(`${sandboxBaseUrl}/server/files/${encodeURIComponent(serverId)}`, {
       timeout: 5000,
       headers: sandboxHeaders,
     });
@@ -244,10 +289,14 @@ async function fetchAndSyncServerTxtFiles({ sandboxBaseUrl, headers: sandboxHead
 }
 
 async function forwardProxyHttp({ sandboxBaseUrl, sandboxHeaders, serverId, roomId, targetPath, req, res }) {
+  if (!validUuid(serverId)) {
+    return res.status(400).json({ error: 'Invalid server session identifier.' });
+  }
+
   const queryStart = req.originalUrl.indexOf('?');
   const search = queryStart !== -1 ? req.originalUrl.slice(queryStart) : '';
   const cleanTarget = targetPath.startsWith('/') ? targetPath : `/${targetPath}`;
-  const downstreamUrl = `${sandboxBaseUrl}/server/proxy/${serverId}${cleanTarget}${search}`;
+  const downstreamUrl = `${sandboxBaseUrl}/server/proxy/${encodeURIComponent(serverId)}${cleanTarget}${search}`;
 
   const headers = {};
   if (process.env.SANDBOX_API_SECRET) {
@@ -278,6 +327,7 @@ async function forwardProxyHttp({ sandboxBaseUrl, sandboxHeaders, serverId, room
     responseType: 'arraybuffer',
     validateStatus: () => true,
     timeout: 20000,
+    maxRedirects: 0,
   });
 
   if (roomId && !['GET', 'HEAD', 'OPTIONS'].includes(String(req.method || '').toUpperCase())) {
@@ -292,13 +342,19 @@ async function forwardProxyHttp({ sandboxBaseUrl, sandboxHeaders, serverId, room
   res.status(response.status);
   for (const [k, v] of Object.entries(response.headers || {})) {
     const lower = k.toLowerCase();
-    if (
-      ['transfer-encoding', 'connection', 'content-length', 'x-frame-options', 'access-control-allow-origin'].includes(lower)
-    ) {
+    if (BLOCKED_PROXY_RESPONSE_HEADERS.has(lower)) continue;
+    // Allow only relative path redirects within the app, never arbitrary external URLs
+    if (lower === 'location' && typeof v === 'string' && (!v.startsWith('/') || v.startsWith('//') || v.startsWith('/\\'))) {
       continue;
     }
     if (v !== undefined) res.setHeader(k, v);
   }
+
+  // Sandbox untrusted server responses even when opened directly in a top-level tab
+  res.setHeader('Content-Security-Policy', 'sandbox allow-scripts allow-forms');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+
   return res.send(Buffer.from(response.data));
 }
 
@@ -306,7 +362,7 @@ export async function executeCode(req, res, next) {
   const startTime = Date.now();
 
   try {
-    const { roomId, language, code, entryFile, files, stdin = '', broadcast = false } = req.body;
+    const { roomId, language, code, entryFile, files, stdin = '', broadcast = false } = req.body || {};
 
     if (!language || typeof language !== 'string') {
       return res.status(400).json({ success: false, error: 'Language is required.' });
@@ -319,6 +375,9 @@ export async function executeCode(req, res, next) {
 
     if (code === undefined || typeof code !== 'string') {
       return res.status(400).json({ success: false, error: 'Code is required.' });
+    }
+    if (code.length > MAX_CODE_LENGTH) {
+      return res.status(400).json({ success: false, error: `Code exceeds maximum allowed length of ${MAX_CODE_LENGTH} characters.` });
     }
 
     if (!(await verifyRoomMembership(roomId, req.userId, res))) return;
@@ -335,7 +394,7 @@ export async function executeCode(req, res, next) {
           code,
           entryFile,
           files,
-          stdin,
+          stdin: typeof stdin === 'string' ? stdin : '',
           timeoutMs: 5000,
         },
         {
@@ -348,7 +407,7 @@ export async function executeCode(req, res, next) {
     }
 
     const result = sandboxResponse.data;
-    if (roomId && broadcast) {
+    if (broadcast === true) {
       const io = getIO();
       if (io) {
         io.to(`app:${roomId}`).emit('code:output', {
@@ -370,23 +429,29 @@ export async function executeCode(req, res, next) {
 export async function startServer(req, res, next) {
   const startTime = Date.now();
   try {
-    const { roomId, entryFile = 'server.js', code, files } = req.body;
-    if (!roomId) {
-      return res.status(400).json({ success: false, error: 'roomId is required to start a server.' });
+    const { roomId, entryFile = 'server.js', code, files } = req.body || {};
+    if (!validId(roomId)) {
+      return res.status(400).json({ success: false, error: 'Valid roomId is required to start a server.' });
     }
     if (!code || typeof code !== 'string') {
       return res.status(400).json({ success: false, error: 'Server entry code is required.' });
+    }
+    if (code.length > MAX_CODE_LENGTH) {
+      return res.status(400).json({ success: false, error: `Code exceeds maximum allowed length of ${MAX_CODE_LENGTH} characters.` });
     }
     if (!(await verifyRoomMembership(roomId, req.userId, res))) return;
 
     const cfg = getSandboxConfig(res);
     if (!cfg) return;
 
-    // Stop any previous sandbox server tracked for this room
     const prevSession = roomServerSessions.get(roomId);
-    if (prevSession) {
+    if (prevSession && validUuid(prevSession.serverId)) {
       try {
-        await axios.post(`${cfg.sandboxBaseUrl}/server/stop/${prevSession.serverId}`, {}, { timeout: 5000, headers: cfg.headers });
+        await axios.post(
+          `${cfg.sandboxBaseUrl}/server/stop/${encodeURIComponent(prevSession.serverId)}`,
+          {},
+          { timeout: 5000, headers: cfg.headers }
+        );
       } catch {
         // ignore stale stop errors
       }
@@ -405,7 +470,7 @@ export async function startServer(req, res, next) {
     }
 
     const data = sandboxResponse.data;
-    if (!data?.running || !data?.serverId) {
+    if (!data?.running || !validUuid(data?.serverId)) {
       return res.status(200).json(data);
     }
 
@@ -431,6 +496,7 @@ export async function startServer(req, res, next) {
       const expiredPayload = clearRoomServerSession(roomId, 'expired');
       if (expiredPayload) emitRoomServerStatus(roomId, expiredPayload);
     }, ttlMs);
+    session.ttlTimer.unref?.();
 
     roomServerSessions.set(roomId, session);
     tokenToSession.set(proxyToken, session);
@@ -451,15 +517,19 @@ export async function startServer(req, res, next) {
 
 export async function stopServer(req, res, next) {
   try {
-    const { roomId, serverId } = req.body;
-    if (!roomId) {
-      return res.status(400).json({ success: false, error: 'roomId is required.' });
-    }
+    const { roomId, serverId } = req.body || {};
     if (!(await verifyRoomMembership(roomId, req.userId, res))) return;
 
     const session = roomServerSessions.get(roomId);
-    const targetServerId = serverId || session?.serverId;
-    if (!targetServerId) {
+    if (!session) {
+      return res.status(200).json({ running: false, stopReason: 'stopped' });
+    }
+    // Strictly bind stop requests to this room's tracked serverId (prevent cross-tenant stop/exfil)
+    if (serverId !== undefined && serverId !== session.serverId) {
+      return res.status(403).json({ success: false, error: 'Server session does not belong to this room.' });
+    }
+    if (!validUuid(session.serverId)) {
+      clearRoomServerSession(roomId, 'stopped');
       return res.status(200).json({ running: false, stopReason: 'stopped' });
     }
 
@@ -467,7 +537,11 @@ export async function stopServer(req, res, next) {
     if (!cfg) return;
 
     try {
-      const stopRes = await axios.post(`${cfg.sandboxBaseUrl}/server/stop/${targetServerId}`, {}, { timeout: 10000, headers: cfg.headers });
+      const stopRes = await axios.post(
+        `${cfg.sandboxBaseUrl}/server/stop/${encodeURIComponent(session.serverId)}`,
+        {},
+        { timeout: 10000, headers: cfg.headers }
+      );
       if (Array.isArray(stopRes.data?.changedTxtFiles) && stopRes.data.changedTxtFiles.length > 0) {
         await syncChangedTxtFilesToRoom(roomId, stopRes.data.changedTxtFiles);
       }
@@ -475,13 +549,7 @@ export async function stopServer(req, res, next) {
       // treat missing/already stopped server cleanly
     }
 
-    const cleared = clearRoomServerSession(roomId, 'stopped') || {
-      roomId,
-      serverId: targetServerId,
-      running: false,
-      stopReason: 'stopped',
-      remainingMs: 0,
-    };
+    const cleared = clearRoomServerSession(roomId, 'stopped');
     emitRoomServerStatus(roomId, cleared);
     return res.status(200).json(cleared);
   } catch (err) {
@@ -509,10 +577,13 @@ export async function getActiveServer(req, res, next) {
     if (!cfg) return;
 
     try {
-      const statusRes = await axios.get(`${cfg.sandboxBaseUrl}/server/status/${session.serverId}`, {
-        timeout: 10000,
-        headers: cfg.headers,
-      });
+      const statusRes = await axios.get(
+        `${cfg.sandboxBaseUrl}/server/status/${encodeURIComponent(session.serverId)}`,
+        {
+          timeout: 10000,
+          headers: cfg.headers,
+        }
+      );
       const { changedTxtFiles, ...liveData } = statusRes.data || {};
       if (Array.isArray(changedTxtFiles) && changedTxtFiles.length > 0) {
         await syncChangedTxtFilesToRoom(roomId, changedTxtFiles);
@@ -540,6 +611,9 @@ export async function proxyAuthenticatedServerRequest(req, res, next) {
   try {
     const { roomId, serverId } = req.params;
     if (!(await verifyRoomMembership(roomId, req.userId, res))) return;
+    if (!validUuid(serverId)) {
+      return res.status(400).json({ error: 'Invalid server session identifier.' });
+    }
 
     const session = roomServerSessions.get(roomId);
     if (!session || session.serverId !== serverId || Date.now() >= session.expiresAt) {
@@ -570,6 +644,9 @@ export async function proxyAuthenticatedServerRequest(req, res, next) {
 export async function liveServerProxy(req, res, next) {
   try {
     const { proxyToken } = req.params;
+    if (!validProxyToken(proxyToken)) {
+      return res.status(404).json({ error: 'Live server preview expired or stopped.' });
+    }
     const session = tokenToSession.get(proxyToken);
     if (!session || Date.now() >= session.expiresAt) {
       if (session) {

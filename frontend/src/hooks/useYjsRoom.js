@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 import * as Y from 'yjs';
 import { SocketIOProvider } from 'y-socket.io';
+import { getClerkToken } from '@/services/api';
 
 const SOCKET_URL = (import.meta.env.VITE_SOCKET_URL || (typeof window !== 'undefined' ? window.location.origin : '')).replace(/\/+$/, '');
 
 /**
- * One Y.Doc + SocketIOProvider per roomId. Waits for the server sync-step-1
- * state update before marking synced: true so clients never hydrate stale/empty docs.
+ * One Y.Doc + SocketIOProvider per roomId. Authenticates via Clerk session token
+ * on every connect/reconnect and waits for server sync-step-1 before synced: true.
  */
 export function useYjsRoom(roomId) {
   const [state, setState] = useState({
@@ -27,6 +28,12 @@ export function useYjsRoom(roomId) {
     const sources = doc.getMap('sources');
     const langs = doc.getMap('langs');
 
+    const socketAuth = (cb) => {
+      getClerkToken()
+        .then((token) => cb({ token: token || '' }))
+        .catch(() => cb({ token: '' }));
+    };
+
     const provider = new SocketIOProvider(
       SOCKET_URL,
       roomId,
@@ -34,10 +41,12 @@ export function useYjsRoom(roomId) {
       {
         disableBc: false,
         autoConnect: false,
+        auth: socketAuth,
       },
       {
         transports: ['websocket'],
         reconnectionAttempts: 10,
+        auth: socketAuth,
       }
     );
 

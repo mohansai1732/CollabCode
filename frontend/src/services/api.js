@@ -11,40 +11,39 @@ const api = axios.create({
 });
 
 let clerkTokenGetter = null;
-let clerkUserGetter = null;
 
-export const setClerkTokenGetter = (getTokenFn, getUserFn) => {
+export const setClerkTokenGetter = (getTokenFn) => {
   clerkTokenGetter = getTokenFn;
-  if (getUserFn) {
-    clerkUserGetter = getUserFn;
-  }
 };
+
+export async function getClerkToken(options) {
+  let token = null;
+
+  if (clerkTokenGetter) {
+    try {
+      token = await clerkTokenGetter(options);
+    } catch (error) {
+      console.error('Failed to retrieve Clerk token from getter:', error);
+    }
+  }
+
+  if (!token && typeof window !== 'undefined' && window.Clerk?.session) {
+    try {
+      token = await window.Clerk.session.getToken(options);
+    } catch {
+      // ignore fallback failure
+    }
+  }
+
+  return token || null;
+}
 
 api.interceptors.request.use(
   async (config) => {
-    let token = null;
-
-    if (clerkTokenGetter) {
-      try {
-        token = await clerkTokenGetter();
-      } catch (error) {
-        console.error('Failed to attach Clerk token from getter:', error);
-      }
-    }
-
-    // Fallback if getter is not yet attached during early page mount/refresh
-    if (!token && typeof window !== 'undefined' && window.Clerk?.session) {
-      try {
-        token = await window.Clerk.session.getToken();
-      } catch (error) {
-        // silently fallback
-      }
-    }
-
+    const token = await getClerkToken();
     if (token) {
       config.headers.Authorization = `Bearer ${token}`;
     }
-
     return config;
   },
   (error) => Promise.reject(error)
@@ -56,20 +55,20 @@ api.interceptors.response.use(
   async (error) => {
     const originalRequest = error.config;
     if (
-      error.response?.status === 401 && 
-      originalRequest && 
-      !originalRequest._retry && 
-      typeof window !== 'undefined' && 
+      error.response?.status === 401 &&
+      originalRequest &&
+      !originalRequest._retry &&
+      typeof window !== 'undefined' &&
       window.Clerk?.session
     ) {
       originalRequest._retry = true;
       try {
-        const freshToken = await window.Clerk.session.getToken({ skipCache: true });
+        const freshToken = await getClerkToken({ skipCache: true });
         if (freshToken) {
           originalRequest.headers.Authorization = `Bearer ${freshToken}`;
           return api(originalRequest);
         }
-      } catch (retryError) {
+      } catch {
         // pass original error through if retry token retrieval fails
       }
     }

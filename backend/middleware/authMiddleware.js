@@ -1,24 +1,19 @@
-import { getAuth, clerkClient } from '@clerk/express';
-import { db } from '../config/firebaseAdmin.js';
+import { getAuth } from '@clerk/express';
 
-// Safe helper to extract auth object
-function extractAuth(req) {
-  if (process.env.CLERK_SECRET_KEY) {
-    try {
-      const clerkAuth = getAuth(req);
-      if (clerkAuth && clerkAuth.userId) return clerkAuth;
-    } catch (e) {
-      // fall back to req.auth
-    }
-  }
-  return req.auth || {};
-}
-
-// 1. Authenticate user
+// Fail-closed auth extraction: only trusts verified Clerk session context.
 export const requireAuth = (req, res, next) => {
-  const auth = extractAuth(req);
+  if (!process.env.CLERK_SECRET_KEY) {
+    return res.status(503).json({ error: 'Authentication service is not configured.' });
+  }
 
-  if (!auth || !auth.userId) {
+  let auth;
+  try {
+    auth = getAuth(req);
+  } catch {
+    return res.status(401).json({ error: 'Unauthorized: Invalid or missing authentication token' });
+  }
+
+  if (!auth?.userId) {
     return res.status(401).json({ error: 'Unauthorized: Invalid or missing authentication token' });
   }
 
@@ -26,4 +21,3 @@ export const requireAuth = (req, res, next) => {
   req.auth = auth;
   next();
 };
-

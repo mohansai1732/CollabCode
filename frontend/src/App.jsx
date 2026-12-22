@@ -1,4 +1,4 @@
-import { useLayoutEffect, useRef } from 'react';
+import { useEffect, useLayoutEffect, useRef } from 'react';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { useAuth } from '@clerk/clerk-react';
 
@@ -13,17 +13,24 @@ import ProtectedRoute from '@/components/ProtectedRoute';
 import ErrorBoundary from '@/components/ErrorBoundary';
 
 import { setClerkTokenGetter } from '@/services/api';
+import { clearAllCachedPreviews } from '@/utils/previewHelpers';
 
 // Attaches the latest Clerk token getter before child effects fire API requests.
 function AxiosAuthBridge() {
-  const { getToken } = useAuth();
+  const { getToken, isLoaded, isSignedIn } = useAuth();
   const getTokenRef = useRef(getToken);
   getTokenRef.current = getToken;
 
   useLayoutEffect(() => {
-    setClerkTokenGetter(() => getTokenRef.current?.());
+    setClerkTokenGetter((options) => getTokenRef.current?.(options));
     return () => setClerkTokenGetter(null);
   }, []);
+
+  useEffect(() => {
+    if (isLoaded && !isSignedIn) {
+      clearAllCachedPreviews();
+    }
+  }, [isLoaded, isSignedIn]);
 
   return null;
 }

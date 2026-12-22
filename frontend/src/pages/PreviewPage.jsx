@@ -7,7 +7,6 @@ import {
   Globe,
   Lock,
   RefreshCw,
-  Terminal,
   X,
 } from 'lucide-react';
 import { fetchRoomById } from '@/services/roomsApi';
@@ -23,6 +22,7 @@ import {
   formatCountdown,
   injectServerBridgeIntoPreview,
   readCachedPreview,
+  sanitizeServerPath,
   writeCachedPreview,
 } from '@/utils/previewHelpers';
 
@@ -63,10 +63,7 @@ export default function PreviewPage() {
   const [serverPreviewKey, setServerPreviewKey] = useState(0);
   const [building, setBuilding] = useState(false);
   const [buildError, setBuildError] = useState('');
-  const [consoleOpen, setConsoleOpen] = useState(false);
-  const [consoleLogs, setConsoleLogs] = useState([]);
 
-  const previewIframeRef = useRef(null);
   const autoBuildTriggeredRef = useRef(false);
   const previewHtmlRef = useRef(previewHtml);
   previewHtmlRef.current = previewHtml;
@@ -175,7 +172,6 @@ export default function PreviewPage() {
           if (!requestedServerMode) {
             setPreviewMode('react');
           }
-          setConsoleLogs([]);
           setPreviewRunKey((k) => k + 1);
           writeCachedPreview(roomId, {
             previewHtml: result.previewHtml,
@@ -277,7 +273,6 @@ export default function PreviewPage() {
         setBuildError('');
         setPreviewHtml(data.previewHtml);
         setPreviewMode('react');
-        setConsoleLogs([]);
         setPreviewRunKey((k) => k + 1);
         writeCachedPreview(roomId, { previewHtml: data.previewHtml, previewMode: 'react' });
       }
@@ -301,17 +296,31 @@ export default function PreviewPage() {
     onServerStatus: handleServerStatus,
   });
 
-  // Capture console logs/errors from sandboxed preview iframe
+  // Sync preview updates live when another CollabCode tab updates the room cache
   useEffect(() => {
-    const onMessage = (event) => {
-      if (!previewIframeRef.current || event.source !== previewIframeRef.current.contentWindow) return;
-      const msg = event.data;
-      if (!msg || msg.source !== 'collabcode-preview') return;
-      setConsoleLogs((prev) => [...prev.slice(-99), { level: msg.level || 'log', text: msg.text || '', ts: Date.now() }]);
+    if (!roomId) return;
+    const expectedKey = `collabcode:preview:${roomId}`;
+    const onStorage = (event) => {
+      if (event.key !== expectedKey || !event.newValue) return;
+      try {
+        const next = JSON.parse(event.newValue);
+        if (next.previewHtml && next.previewHtml !== previewHtmlRef.current) {
+          setBuildError('');
+          setPreviewHtml(next.previewHtml);
+          setPreviewRunKey((k) => k + 1);
+        }
+        if (next.entryFile) setEntryFileName(next.entryFile);
+        if (next.serverPreviewPath) setServerPreviewPath(next.serverPreviewPath);
+        if (next.previewMode === 'react' || next.previewMode === 'server') {
+          setPreviewMode(next.previewMode);
+        }
+      } catch {
+        // ignore malformed storage entry
+      }
     };
-    window.addEventListener('message', onMessage);
-    return () => window.removeEventListener('message', onMessage);
-  }, []);
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, [roomId]);
 
   const liveServerUrl = useMemo(() => {
     if (!serverState?.running || !serverState?.livePath) return '';
@@ -321,11 +330,6 @@ export default function PreviewPage() {
   const effectivePreviewHtml = useMemo(
     () => injectServerBridgeIntoPreview(previewHtml, liveServerUrl),
     [previewHtml, liveServerUrl]
-  );
-
-  const errorCount = useMemo(
-    () => consoleLogs.filter((entry) => entry.level === 'error').length,
-    [consoleLogs]
   );
 
   const switchMode = (nextMode) => {
@@ -374,7 +378,7 @@ export default function PreviewPage() {
   }
 
   const hasReactApp = Boolean(previewHtml || findReactEntryFile(files, entryFileName));
-  const normalizedServerPath = serverPreviewPath.startsWith('/') ? serverPreviewPath : `/${serverPreviewPath}`;
+  const normalizedServerPath = sanitizeServerPath(serverPreviewPath);
 
   return (
     <div className="h-screen w-screen flex flex-col bg-[#ffffff] text-[#262626] overflow-hidden">
@@ -385,7 +389,7 @@ export default function PreviewPage() {
           className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[#ffffff] border border-[#d4d4d8] hover:bg-[#ececef] text-xs font-medium text-[#262626] transition-colors"
         >
           <ChevronLeft className="w-3.5 h-3.5" />
-          Back to Editor
+          Open Editor
         </Link>
 
         <div className="hidden sm:flex items-center gap-2 text-xs text-[#525252]">
@@ -481,29 +485,11 @@ export default function PreviewPage() {
             {building ? 'Building...' : previewMode === 'server' ? 'Reload' : 'Rebuild'}
           </button>
 
-          {previewMode === 'react' && (
-            <button
-              type="button"
-              onClick={() => setConsoleOpen((v) => !v)}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-xs font-medium cursor-pointer ${
-                errorCount > 0
-                  ? 'bg-[#fef2f2] border-[#fecaca] text-[#dc2626]'
-                  : consoleOpen
-                    ? 'bg-[#262626] border-[#262626] text-white'
-                    : 'bg-[#ffffff] border-[#d4d4d8] hover:bg-[#ececef] text-[#262626]'
-              }`}
-              title="Toggle runtime console"
-            >
-              <Terminal className="w-3.5 h-3.5" />
-              Console{consoleLogs.length > 0 ? ` (${consoleLogs.length})` : ''}
-            </button>
-          )}
-
           {previewMode === 'server' && liveServerUrl && (
             <a
               href={`${liveServerUrl}${normalizedServerPath}`}
               target="_blank"
-              rel="noreferrer"
+              rel="noopener noreferrer"
               className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#ffffff] border border-[#d4d4d8] hover:bg-[#ececef] text-xs font-medium text-[#262626]"
               title="Open Express route in new browser tab"
             >
@@ -540,7 +526,6 @@ export default function PreviewPage() {
           />
         ) : effectivePreviewHtml ? (
           <iframe
-            ref={previewIframeRef}
             key={`react-full-${previewRunKey}-${liveServerUrl}`}
             title="React Full Page Preview"
             sandbox="allow-scripts allow-forms"
@@ -567,51 +552,6 @@ export default function PreviewPage() {
           </div>
         )}
       </main>
-
-      {/* Optional Collapsible Runtime Console */}
-      {consoleOpen && (
-        <section className="h-44 shrink-0 bg-[#f7f7f8] border-t border-[#dfdfe4] flex flex-col">
-          <div className="px-4 py-1.5 bg-[#ececef] border-b border-[#dcdce0] flex items-center justify-between text-xs">
-            <span className="font-semibold text-[#262626] uppercase tracking-wider">Preview Console</span>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => setConsoleLogs([])}
-                className="text-[#525252] hover:text-[#262626] cursor-pointer"
-              >
-                Clear
-              </button>
-              <button
-                type="button"
-                onClick={() => setConsoleOpen(false)}
-                className="text-[#525252] hover:text-[#262626] cursor-pointer"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          </div>
-          <div className="flex-1 overflow-y-auto p-3 font-mono text-xs space-y-1">
-            {consoleLogs.length === 0 ? (
-              <p className="text-[#9a9aa0] italic">No console logs or runtime errors yet.</p>
-            ) : (
-              consoleLogs.map((entry, idx) => (
-                <div
-                  key={`${entry.ts}-${idx}`}
-                  className={`whitespace-pre-wrap ${
-                    entry.level === 'error'
-                      ? 'text-[#dc2626]'
-                      : entry.level === 'warn'
-                        ? 'text-[#b45309]'
-                        : 'text-[#262626]'
-                  }`}
-                >
-                  [{entry.level}] {entry.text}
-                </div>
-              ))
-            )}
-          </div>
-        </section>
-      )}
     </div>
   );
 }

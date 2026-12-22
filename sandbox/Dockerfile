@@ -34,26 +34,28 @@ RUN mkdir -p /etc/apt/keyrings \
     && apt-get install -y nodejs \
     && rm -rf /var/lib/apt/lists/*
 
-# 3. Create unprivileged sandbox user (UID 1001) for isolated code execution
-RUN useradd -u 1001 -m -s /bin/bash sandbox_user
+# 3. Create isolated unprivileged UID pool (1001-1016) so concurrent runs cannot access each other's 0700 workspaces
+RUN useradd -u 1001 -M -s /usr/sbin/nologin sandbox_user \
+    && for i in $(seq 1 15); do \
+      useradd -u $((1001 + i)) -M -s /usr/sbin/nologin "sandbox_u${i}"; \
+    done
 
-# 4. Set up application directory
+# 4. Set up application directory with reproducible lockfile install
 WORKDIR /app
 
-# Copy dependency definition and install
-COPY package.json ./
-RUN npm install --omit=dev
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev && chmod -R a+rX /app/node_modules
 
-# Copy application code
 COPY server.js ./
 COPY runners/ ./runners/
 COPY entrypoint.sh ./
 
-# Fix permissions and line endings
-RUN chmod +x entrypoint.sh \
-    && sed -i 's/\r$//' entrypoint.sh
+# Restrict sandbox control source code to root while keeping node_modules readable for user code
+RUN sed -i 's/\r$//' entrypoint.sh \
+    && chmod 0700 entrypoint.sh runners \
+    && chmod 0600 server.js package.json package-lock.json runners/*.js
 
-# 5. Production Healthcheck (dynamically resolves to container's configured $PORT)
+# 5. Production Healthcheck
 HEALTHCHECK --interval=20s --timeout=5s --start-period=5s --retries=3 \
   CMD curl -f "http://127.0.0.1:${PORT}/health" || exit 1
 

@@ -8,36 +8,128 @@ import { v4 as uuidv4 } from 'uuid';
 import * as esbuild from 'esbuild';
 import { compile as compileTailwind } from 'tailwindcss';
 
-const MAX_OUTPUT_BYTES = 64 * 1024; // 64 KB max output
-const DEFAULT_TIMEOUT_MS = 5000;    // 5 seconds max execution
+const MAX_OUTPUT_BYTES = 64 * 1024;
+const DEFAULT_TIMEOUT_MS = 5000;
+const MAX_CHILD_FILE_BYTES = 10 * 1024 * 1024; // 10 MB per written file
+const NODE_MAX_OLD_SPACE_MB = 192;
+
 export const IS_WINDOWS = process.platform === 'win32';
 export const SANDBOX_NODE_MODULES = path.resolve(import.meta.dirname, '..', 'node_modules');
 const TAILWIND_PKG_DIR = path.join(SANDBOX_NODE_MODULES, 'tailwindcss');
 const sandboxRequire = createRequire(path.join(SANDBOX_NODE_MODULES, '_anchor.js'));
+const HAS_PRLIMIT = !IS_WINDOWS && fsSync.existsSync('/usr/bin/prlimit');
+
+// Load isolated unprivileged UID/GID pool from /etc/passwd when running as root on Linux
+function loadSandboxUidPool() {
+  if (IS_WINDOWS || !process.getuid || process.getuid() !== 0) return [];
+  try {
+    const passwd = fsSync.readFileSync('/etc/passwd', 'utf8');
+    const pool = [];
+    for (const line of passwd.split('\n')) {
+      const parts = line.split(':');
+      if (parts.length < 4) continue;
+      const username = parts[0];
+      if (username === 'sandbox_user' || /^sandbox_u\d+$/.test(username)) {
+        const uid = Number(parts[2]);
+        const gid = Number(parts[3]);
+        if (Number.isInteger(uid) && uid >= 1000 && Number.isInteger(gid) && gid >= 1000) {
+          pool.push({ uid, gid, username });
+        }
+      }
+    }
+    return pool.sort((a, b) => a.uid - b.uid);
+  } catch {
+    return [];
+  }
+}
+
+const SANDBOX_UID_POOL = loadSandboxUidPool();
+const busySlotUids = new Set();
+export let hasSandboxUser = SANDBOX_UID_POOL.length > 0;
+
+export function acquireSandboxSlot() {
+  if (!hasSandboxUser) {
+    return { uid: null, gid: null, release: () => {} };
+  }
+  const free = SANDBOX_UID_POOL.find((slot) => !busySlotUids.has(slot.uid));
+  if (!free) return null;
+
+  busySlotUids.add(free.uid);
+  let released = false;
+  return {
+    uid: free.uid,
+    gid: free.gid,
+    release: () => {
+      if (!released) {
+        released = true;
+        busySlotUids.delete(free.uid);
+      }
+    },
+  };
+}
+
+export async function chownRecursive(targetPath, uid, gid) {
+  if (IS_WINDOWS || uid === null || gid === null) return;
+  try {
+    const stat = await fs.lstat(targetPath);
+    if (stat.isSymbolicLink()) return;
+    await fs.chown(targetPath, uid, gid);
+    if (stat.isDirectory()) {
+      const entries = await fs.readdir(targetPath);
+      await Promise.all(entries.map((name) => chownRecursive(path.join(targetPath, name), uid, gid)));
+    }
+  } catch {
+    // ignore transient cleanup race
+  }
+}
+
+export async function prepareIsolatedRunDir(parentName, id, slot) {
+  const runsParentDir = path.join(os.tmpdir(), parentName);
+  const runDir = path.join(runsParentDir, id);
+  await fs.mkdir(runDir, { recursive: true });
+
+  if (!IS_WINDOWS) {
+    // Parent directory is traverse-only (0711) so tenants cannot enumerate other run UUIDs.
+    await fs.chmod(runsParentDir, 0o711).catch(() => {});
+    if (slot && slot.uid !== null && slot.gid !== null) {
+      await fs.chown(runDir, slot.uid, slot.gid).catch(() => {});
+    }
+    await fs.chmod(runDir, 0o700).catch(() => {});
+  }
+
+  return runDir;
+}
+
+function isInsideDir(candidate, baseDir) {
+  return candidate === baseDir || candidate.startsWith(baseDir + path.sep);
+}
 
 let baseTailwindCompilerPromise = null;
 
 async function loadTailwindStylesheet(id, base, userRootDir = null) {
+  const realTwDir = await fs.realpath(TAILWIND_PKG_DIR);
   if (id === 'tailwindcss' || id === 'tailwindcss/index.css') {
-    const target = path.join(TAILWIND_PKG_DIR, 'index.css');
-    return { path: target, base: TAILWIND_PKG_DIR, content: await fs.readFile(target, 'utf8') };
+    const target = path.join(realTwDir, 'index.css');
+    return { path: target, base: realTwDir, content: await fs.readFile(target, 'utf8') };
   }
   if (id.startsWith('tailwindcss/')) {
     const relTw = id.slice('tailwindcss/'.length);
-    const resolvedTw = path.resolve(TAILWIND_PKG_DIR, relTw.endsWith('.css') ? relTw : `${relTw}.css`);
-    if (resolvedTw !== TAILWIND_PKG_DIR && !resolvedTw.startsWith(TAILWIND_PKG_DIR + path.sep)) {
+    const resolvedTw = path.resolve(realTwDir, relTw.endsWith('.css') ? relTw : `${relTw}.css`);
+    const realTarget = await fs.realpath(resolvedTw);
+    if (!isInsideDir(realTarget, realTwDir)) {
       throw new Error(`Invalid Tailwind stylesheet path: "${id}"`);
     }
-    return { path: resolvedTw, base: path.dirname(resolvedTw), content: await fs.readFile(resolvedTw, 'utf8') };
+    return { path: realTarget, base: path.dirname(realTarget), content: await fs.readFile(realTarget, 'utf8') };
   }
-  const baseDir = base || TAILWIND_PKG_DIR;
+  const baseDir = base || realTwDir;
   const resolved = path.resolve(baseDir, id);
-  const inTailwind = resolved === TAILWIND_PKG_DIR || resolved.startsWith(TAILWIND_PKG_DIR + path.sep);
-  const inUserDir = userRootDir && (resolved === userRootDir || resolved.startsWith(userRootDir + path.sep));
+  const realTarget = await fs.realpath(resolved);
+  const inTailwind = isInsideDir(realTarget, realTwDir);
+  const inUserDir = userRootDir && isInsideDir(realTarget, userRootDir);
   if (!inTailwind && !inUserDir) {
     throw new Error(`Stylesheet import outside sandbox is blocked: "${id}"`);
   }
-  return { path: resolved, base: path.dirname(resolved), content: await fs.readFile(resolved, 'utf8') };
+  return { path: realTarget, base: path.dirname(realTarget), content: await fs.readFile(realTarget, 'utf8') };
 }
 
 function getBaseTailwindCompiler() {
@@ -68,7 +160,6 @@ function extractTailwindCandidates(sources) {
 
   for (const src of sources) {
     if (typeof src !== 'string' || !src) continue;
-    // Extract string literals ('...' / "...") and static template chunks (`...`)
     const quotedRegex = /"([^"\\]|\\.)*"|'([^'\\]|\\.)*'/g;
     let m;
     while ((m = quotedRegex.exec(src)) !== null && candidates.size < 5000) {
@@ -121,7 +212,7 @@ function buildReactPreviewHtml(bundleJs, bundleCss, tailwindCss = '') {
       html, body { margin: 0; padding: 0; height: 100%; font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: #18181b; background: #ffffff; }
       #root { min-height: 100%; }
     }
-    #collabcode-runtime-error { display: none; margin: 12px; padding: 12px; border-radius: 8px; border: 1px solid #fecaca; background: #fef2f2; color: #dc2626; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; white-space: pre-wrap; }
+    #collabcode-runtime-error { display: none; margin: 12px; padding: 12px; border-radius: 8px; border: 1px solid #fecaca; background: #fef2f2; color: #dc2626; font-family: ui-monospace, monospace; font-size: 12px; white-space: pre-wrap; }
   </style>
   ${safeCss ? `<style>${safeCss}</style>` : ''}
 </head>
@@ -130,36 +221,16 @@ function buildReactPreviewHtml(bundleJs, bundleCss, tailwindCss = '') {
   <pre id="collabcode-runtime-error"></pre>
   <script>
     (function () {
-      var sendLog = function (level, args) {
-        try {
-          var text = Array.prototype.slice.call(args).map(function (item) {
-            if (typeof item === 'string') return item;
-            try { return JSON.stringify(item, null, 2); } catch (e) { return String(item); }
-          }).join(' ');
-          window.parent.postMessage({ source: 'collabcode-preview', level: level, text: text }, '*');
-        } catch (e) {}
-      };
-      ['log', 'info', 'warn', 'error'].forEach(function (level) {
-        var orig = console[level];
-        console[level] = function () {
-          sendLog(level, arguments);
-          if (orig) return orig.apply(console, arguments);
-        };
-      });
       var showError = function (msg) {
         var el = document.getElementById('collabcode-runtime-error');
-        if (el) {
-          el.style.display = 'block';
-          el.textContent = msg;
-        }
-        sendLog('error', [msg]);
+        if (el) { el.style.display = 'block'; el.textContent = msg; }
       };
       window.addEventListener('error', function (ev) {
         showError(ev.error && ev.error.stack ? ev.error.stack : (ev.message || 'Runtime error'));
       });
       window.addEventListener('unhandledrejection', function (ev) {
-        var reason = ev.reason;
-        showError(reason && reason.stack ? reason.stack : String(reason || 'Unhandled promise rejection'));
+        var r = ev.reason;
+        showError(r && r.stack ? r.stack : String(r || 'Unhandled promise rejection'));
       });
     })();
   </script>
@@ -168,50 +239,38 @@ function buildReactPreviewHtml(bundleJs, bundleCss, tailwindCss = '') {
 </html>`;
 }
 
-export let hasSandboxUser = false;
-
-// Determine sandbox execution environment at startup
-try {
-  if (!IS_WINDOWS && process.getuid && process.getuid() === 0) {
-    hasSandboxUser = true; // In Docker container running as root, we can drop to sandbox_user
+export function buildLimitedCommand(command, args) {
+  if (HAS_PRLIMIT) {
+    return {
+      command: '/usr/bin/prlimit',
+      args: ['--core=0', `--fsize=${MAX_CHILD_FILE_BYTES}`, '--', command, ...args],
+    };
   }
-} catch (e) {
-  // Ignore
+  return { command, args };
 }
 
-/**
- * Safely terminates a process and all its child/grandchild processes
- * scoped ONLY to the given child's process tree.
- */
 export function terminateProcessTree(child, pid) {
   if (!pid) return;
 
   if (IS_WINDOWS) {
     try {
       execSync(`taskkill /pid ${pid} /T /F`, { stdio: 'ignore' });
-    } catch (e) {
-      try { child.kill('SIGKILL'); } catch (err) { }
+    } catch {
+      try { child.kill('SIGKILL'); } catch { }
     }
   } else {
-    // 1. Try sending SIGKILL to the process group if detached
     try {
       process.kill(-pid, 'SIGKILL');
-    } catch (e) {
-      // If process group kill fails, kill the direct process
-      try { child.kill('SIGKILL'); } catch (err) { }
+    } catch {
+      try { child.kill('SIGKILL'); } catch { }
     }
-
-    // 2. Also query any direct children of this PID and kill them explicitly
     try {
       execSync(`pkill -9 -P ${pid} 2>/dev/null || true`, { stdio: 'ignore' });
-    } catch (e) { }
+    } catch { }
   }
 }
 
-/**
- * Execute a command with strict timeout, stdin pipe, and output size cap
- */
-function runProcess({ command, args, cwd, stdin = '', timeoutMs = DEFAULT_TIMEOUT_MS, runAsSandboxUser = false }) {
+function runProcess({ command, args, cwd, stdin = '', timeoutMs = DEFAULT_TIMEOUT_MS, slot = null }) {
   return new Promise((resolve) => {
     const startTime = Date.now();
     let stdout = '';
@@ -222,83 +281,71 @@ function runProcess({ command, args, cwd, stdin = '', timeoutMs = DEFAULT_TIMEOU
     let timer = null;
     let forceKillTimer = null;
 
-    let finalCommand = command;
-    let finalArgs = args;
-
-    // Apply network isolation and user sandbox if inside Linux/Docker environment
-    if (!IS_WINDOWS && runAsSandboxUser && hasSandboxUser) {
-      const fullCmd = [command, ...args].map(a => `'${a.replace(/'/g, "'\\''")}'`).join(' ');
-      finalCommand = 'su';
-      finalArgs = ['-s', '/bin/sh', 'sandbox_user', '-c', fullCmd];
-    }
+    const limited = buildLimitedCommand(command, args);
+    const spawnOpts = {
+      cwd,
+      detached: !IS_WINDOWS,
+      env: {
+        PATH: process.env.PATH || '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+        LANG: 'en_US.UTF-8',
+        LC_ALL: 'en_US.UTF-8',
+        PYTHONUNBUFFERED: '1',
+        NODE_ENV: 'production',
+        NODE_OPTIONS: `--max-old-space-size=${NODE_MAX_OLD_SPACE_MB}`,
+        TMPDIR: cwd,
+        HOME: cwd,
+      },
+      stdio: ['pipe', 'pipe', 'pipe'],
+      ...(slot && slot.uid !== null && slot.gid !== null ? { uid: slot.uid, gid: slot.gid } : {}),
+    };
 
     let child;
     try {
-      child = spawn(finalCommand, finalArgs, {
-        cwd,
-        detached: !IS_WINDOWS, // Create independent process group for the execution tree on POSIX
-        env: {
-          PATH: process.env.PATH || '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
-          LANG: 'en_US.UTF-8',
-          LC_ALL: 'en_US.UTF-8',
-          PYTHONUNBUFFERED: '1',
-          NODE_ENV: 'production'
-        },
-        stdio: ['pipe', 'pipe', 'pipe']
-      });
+      child = spawn(limited.command, limited.args, spawnOpts);
     } catch (err) {
       return resolve({
         stdout: '',
         stderr: `Failed to spawn process: ${err.message}`,
         exitCode: 1,
-        executionTimeMs: 0
+        executionTimeMs: 0,
       });
     }
 
     const pid = child.pid;
 
-    // Unified single-settlement function
     function safeResolve(result) {
       if (settled) return;
       settled = true;
-
       if (timer) clearTimeout(timer);
       if (forceKillTimer) clearTimeout(forceKillTimer);
-
-      // Force-close stdio streams to prevent hanging pipes
-      try { child.stdout?.destroy(); } catch (e) { }
-      try { child.stderr?.destroy(); } catch (e) { }
-      try { child.stdin?.destroy(); } catch (e) { }
-
+      try { child.stdout?.destroy(); } catch { }
+      try { child.stderr?.destroy(); } catch { }
+      try { child.stdin?.destroy(); } catch { }
       resolve(result);
     }
 
-    // Safety timeout
     timer = setTimeout(() => {
       killedDueToTimeout = true;
       terminateProcessTree(child, pid);
-
-      // Safety net: if streams or close event do not settle within 800ms, force-resolve
       forceKillTimer = setTimeout(() => {
         safeResolve({
           stdout,
           stderr: (stderr ? stderr + '\n' : '') + `Execution Timed Out (Limit: ${timeoutMs / 1000}s)`,
           exitCode: 124,
-          executionTimeMs: Date.now() - startTime
+          executionTimeMs: Date.now() - startTime,
         });
       }, 800);
     }, timeoutMs);
 
-    // Stream stdin if provided
     if (stdin && child.stdin) {
       try {
         child.stdin.write(stdin);
         child.stdin.end();
-      } catch (err) {
-        // Child might have exited immediately
+      } catch {
+        // Child may have exited immediately
       }
     } else if (child.stdin) {
-      try { child.stdin.end(); } catch (e) { }
+      try { child.stdin.end(); } catch { }
     }
 
     child.stdout.on('data', (data) => {
@@ -329,75 +376,72 @@ function runProcess({ command, args, cwd, stdin = '', timeoutMs = DEFAULT_TIMEOU
         stdout,
         stderr: stderr || err.message,
         exitCode: 1,
-        executionTimeMs: Date.now() - startTime
+        executionTimeMs: Date.now() - startTime,
       });
     });
 
     child.on('close', (code, signal) => {
       const executionTimeMs = Date.now() - startTime;
-
       if (killedDueToTimeout) {
         return safeResolve({
           stdout,
           stderr: (stderr ? stderr + '\n' : '') + `Execution Timed Out (Limit: ${timeoutMs / 1000}s)`,
           exitCode: 124,
-          executionTimeMs
+          executionTimeMs,
         });
       }
-
       if (killedDueToOutputLimit) {
         return safeResolve({
           stdout,
           stderr: (stderr ? stderr + '\n' : '') + 'Process killed: output buffer exceeded 64KB limit',
           exitCode: 137,
-          executionTimeMs
+          executionTimeMs,
         });
       }
-
       safeResolve({
         stdout,
         stderr,
         exitCode: code ?? (signal ? 1 : 0),
-        executionTimeMs
+        executionTimeMs,
       });
     });
   });
 }
 
-/**
- * Main execution handler for supported languages
- */
 export async function executeCode({ language, code, entryFile, files, stdin = '', timeoutMs = DEFAULT_TIMEOUT_MS }) {
+  const slot = acquireSandboxSlot();
+  if (!slot) {
+    return {
+      stdout: '',
+      stderr: 'Sandbox is currently at capacity. Please retry shortly.',
+      exitCode: 1,
+      executionTimeMs: 0,
+    };
+  }
+
   const runId = uuidv4();
-  const runsParentDir = path.join(os.tmpdir(), 'collabcode_runs');
-  const runDir = path.join(runsParentDir, runId);
+  let runDir = null;
 
   try {
-    await fs.mkdir(runDir, { recursive: true });
-
-    // In Linux/Docker, grant permissions so sandbox_user (UID 1001) can read/write files in this run dir
-    if (!IS_WINDOWS) {
-      try {
-        await fs.chmod(runsParentDir, 0o777);
-        await fs.chmod(runDir, 0o777);
-      } catch (e) { }
-    }
-
+    runDir = await prepareIsolatedRunDir('collabcode_runs', runId, slot);
+    const realRunDir = await fs.realpath(runDir);
     const lang = String(language || '').toLowerCase().trim();
 
     switch (lang) {
       case 'c': {
-        const sourcePath = path.join(runDir, 'main.c');
-        const binPath = path.join(runDir, IS_WINDOWS ? 'main.exe' : 'main');
+        const sourcePath = path.join(realRunDir, 'main.c');
+        const binName = IS_WINDOWS ? 'main.exe' : 'main';
+        const binPath = path.join(realRunDir, binName);
         await fs.writeFile(sourcePath, code, 'utf8');
+        await chownRecursive(realRunDir, slot.uid, slot.gid);
 
-        // Compile
+        // Compile as unprivileged sandbox slot UID (never as root)
         const compile = await runProcess({
           command: 'gcc',
-          args: ['-O0', '-std=c17', '-Wall', 'main.c', '-o', IS_WINDOWS ? 'main.exe' : 'main'],
-          cwd: runDir,
+          args: ['-O0', '-std=c17', '-Wall', 'main.c', '-o', binName],
+          cwd: realRunDir,
           timeoutMs: 25000,
-          runAsSandboxUser: false // Compile as normal user
+          slot,
         });
 
         if (compile.exitCode !== 0) {
@@ -406,36 +450,35 @@ export async function executeCode({ language, code, entryFile, files, stdin = ''
             stderr: '',
             compileError: compile.stderr || compile.stdout || 'Compilation failed',
             exitCode: compile.exitCode,
-            executionTimeMs: compile.executionTimeMs
+            executionTimeMs: compile.executionTimeMs,
           };
         }
 
-        // Execute compiled binary (network disabled, sandbox user)
-        const exec = await runProcess({
+        return await runProcess({
           command: binPath,
           args: [],
-          cwd: runDir,
+          cwd: realRunDir,
           stdin,
           timeoutMs,
-          runAsSandboxUser: true
+          slot,
         });
-
-        return exec;
       }
 
       case 'cpp':
       case 'c++': {
-        const sourcePath = path.join(runDir, 'main.cpp');
-        const binPath = path.join(runDir, IS_WINDOWS ? 'main.exe' : 'main');
+        const sourcePath = path.join(realRunDir, 'main.cpp');
+        const binName = IS_WINDOWS ? 'main.exe' : 'main';
+        const binPath = path.join(realRunDir, binName);
         await fs.writeFile(sourcePath, code, 'utf8');
+        await chownRecursive(realRunDir, slot.uid, slot.gid);
 
-        // Compile
+        // Compile as unprivileged sandbox slot UID (never as root)
         const compile = await runProcess({
           command: 'g++',
-          args: ['-O0', '-std=c++23', '-Wall', 'main.cpp', '-o', IS_WINDOWS ? 'main.exe' : 'main'],
-          cwd: runDir,
+          args: ['-O0', '-std=c++23', '-Wall', 'main.cpp', '-o', binName],
+          cwd: realRunDir,
           timeoutMs: 25000,
-          runAsSandboxUser: false
+          slot,
         });
 
         if (compile.exitCode !== 0) {
@@ -444,40 +487,35 @@ export async function executeCode({ language, code, entryFile, files, stdin = ''
             stderr: '',
             compileError: compile.stderr || compile.stdout || 'Compilation failed',
             exitCode: compile.exitCode,
-            executionTimeMs: compile.executionTimeMs
+            executionTimeMs: compile.executionTimeMs,
           };
         }
 
-        // Execute compiled binary (network disabled, sandbox user)
-        const exec = await runProcess({
+        return await runProcess({
           command: binPath,
           args: [],
-          cwd: runDir,
+          cwd: realRunDir,
           stdin,
           timeoutMs,
-          runAsSandboxUser: true
+          slot,
         });
-
-        return exec;
       }
 
       case 'java': {
-        // Detect class name or default to Main
         const classMatch = code.match(/public\s+class\s+([A-Za-z0-9_]+)/) || code.match(/class\s+([A-Za-z0-9_]+)/);
         const className = classMatch ? classMatch[1] : 'Main';
-        const sourcePath = path.join(runDir, `${className}.java`);
-
-        // Strip or comment package declaration so code runs from default root package
+        const sourcePath = path.join(realRunDir, `${className}.java`);
         const sanitizedJavaCode = code.replace(/^\s*package\s+[^;]+;/m, '// [CollabCode Sandbox removed package declaration] $&');
         await fs.writeFile(sourcePath, sanitizedJavaCode, 'utf8');
+        await chownRecursive(realRunDir, slot.uid, slot.gid);
 
-        // Compile
+        // Compile as unprivileged sandbox slot UID (never as root)
         const compile = await runProcess({
           command: 'javac',
           args: [`${className}.java`],
-          cwd: runDir,
+          cwd: realRunDir,
           timeoutMs: 25000,
-          runAsSandboxUser: false
+          slot,
         });
 
         if (compile.exitCode !== 0) {
@@ -486,39 +524,35 @@ export async function executeCode({ language, code, entryFile, files, stdin = ''
             stderr: '',
             compileError: compile.stderr || compile.stdout || 'Java compilation failed',
             exitCode: compile.exitCode,
-            executionTimeMs: compile.executionTimeMs
+            executionTimeMs: compile.executionTimeMs,
           };
         }
 
-        // Execute Java class
-        const exec = await runProcess({
+        return await runProcess({
           command: 'java',
           args: ['-Xms16m', '-Xmx256m', '-Xss8m', className],
-          cwd: runDir,
+          cwd: realRunDir,
           stdin,
           timeoutMs,
-          runAsSandboxUser: true
+          slot,
         });
-
-        return exec;
       }
 
       case 'python':
       case 'py': {
-        const sourcePath = path.join(runDir, 'main.py');
+        const sourcePath = path.join(realRunDir, 'main.py');
         await fs.writeFile(sourcePath, code, 'utf8');
+        await chownRecursive(realRunDir, slot.uid, slot.gid);
 
         const pyCommand = IS_WINDOWS ? 'python' : 'python3';
-        const exec = await runProcess({
+        return await runProcess({
           command: pyCommand,
           args: ['-u', 'main.py'],
-          cwd: runDir,
+          cwd: realRunDir,
           stdin,
           timeoutMs,
-          runAsSandboxUser: true
+          slot,
         });
-
-        return exec;
       }
 
       case 'javascript':
@@ -526,7 +560,6 @@ export async function executeCode({ language, code, entryFile, files, stdin = ''
       case 'node':
       case 'ts':
       case 'typescript': {
-        const realRunDir = await fs.realpath(runDir);
         const defaultName = (lang === 'ts' || lang === 'typescript') ? 'main.ts' : 'main.js';
         const safeEntry = normalizeWorkspacePath(entryFile) || defaultName;
         const rawEntries = new Map();
@@ -543,7 +576,8 @@ export async function executeCode({ language, code, entryFile, files, stdin = ''
         const compileStart = Date.now();
         try {
           for (const [relPath, fileContent] of rawEntries.entries()) {
-            const absPath = path.join(realRunDir, relPath);
+            const absPath = path.resolve(realRunDir, relPath);
+            if (!isInsideDir(absPath, realRunDir)) continue;
             await fs.mkdir(path.dirname(absPath), { recursive: true });
             const ext = path.extname(relPath).toLowerCase();
             if (ext === '.js' || ext === '.mjs' || ext === '.ts') {
@@ -575,7 +609,7 @@ export async function executeCode({ language, code, entryFile, files, stdin = ''
         }
 
         const runnerPath = path.join(realRunDir, '_collabcode_node_runner.cjs');
-        const entryTarget = path.join(realRunDir, safeEntry);
+        const entryTarget = path.resolve(realRunDir, safeEntry);
         await fs.writeFile(
           runnerPath,
           [
@@ -585,17 +619,16 @@ export async function executeCode({ language, code, entryFile, files, stdin = ''
           ].join('\n'),
           'utf8'
         );
+        await chownRecursive(realRunDir, slot.uid, slot.gid);
 
-        const exec = await runProcess({
+        return await runProcess({
           command: 'node',
           args: [runnerPath],
           cwd: realRunDir,
           stdin,
           timeoutMs,
-          runAsSandboxUser: true
+          slot,
         });
-
-        return exec;
       }
 
       case 'react':
@@ -603,7 +636,6 @@ export async function executeCode({ language, code, entryFile, files, stdin = ''
       case 'tsx': {
         const isTsx = lang === 'tsx';
         const compileStart = Date.now();
-        const realRunDir = await fs.realpath(runDir);
         const writtenPaths = new Set();
 
         if (files && typeof files === 'object' && !Array.isArray(files)) {
@@ -611,7 +643,8 @@ export async function executeCode({ language, code, entryFile, files, stdin = ''
             if (typeof fileContent !== 'string') continue;
             const relPath = normalizeWorkspacePath(rawPath);
             if (!relPath) continue;
-            const absPath = path.join(realRunDir, relPath);
+            const absPath = path.resolve(realRunDir, relPath);
+            if (!isInsideDir(absPath, realRunDir)) continue;
             await fs.mkdir(path.dirname(absPath), { recursive: true });
             await fs.writeFile(absPath, fileContent, 'utf8');
             writtenPaths.add(relPath);
@@ -619,7 +652,10 @@ export async function executeCode({ language, code, entryFile, files, stdin = ''
         }
 
         const safeEntryName = normalizeWorkspacePath(entryFile) || (isTsx ? 'App.tsx' : 'App.jsx');
-        const entryAbsPath = path.join(realRunDir, safeEntryName);
+        const entryAbsPath = path.resolve(realRunDir, safeEntryName);
+        if (!isInsideDir(entryAbsPath, realRunDir)) {
+          return { stdout: '', stderr: 'Invalid entry file path.', exitCode: 1, executionTimeMs: 0 };
+        }
         await fs.mkdir(path.dirname(entryAbsPath), { recursive: true });
         await fs.writeFile(entryAbsPath, code, 'utf8');
         writtenPaths.add(safeEntryName);
@@ -675,11 +711,16 @@ export async function executeCode({ language, code, entryFile, files, stdin = ''
           name: 'collabcode-sandbox-resolver',
           setup(build) {
             build.onLoad({ filter: /\.css$/ }, async (args) => {
-              const resolvedPath = path.resolve(args.path);
-              if (resolvedPath !== realRunDir && !resolvedPath.startsWith(realRunDir + path.sep)) {
+              let realCssPath;
+              try {
+                realCssPath = await fs.realpath(args.path);
+              } catch {
                 return null;
               }
-              const cssSrc = await fs.readFile(resolvedPath, 'utf8');
+              if (!isInsideDir(realCssPath, realRunDir)) {
+                return null;
+              }
+              const cssSrc = await fs.readFile(realCssPath, 'utf8');
               if (!/@import\s+["']tailwindcss|@tailwind\b|@apply\b|@theme\b/.test(cssSrc)) {
                 return null;
               }
@@ -697,7 +738,7 @@ export async function executeCode({ language, code, entryFile, files, stdin = ''
               }
               try {
                 const compiled = await compileTailwind(normalizedCss, {
-                  base: path.dirname(resolvedPath),
+                  base: path.dirname(realCssPath),
                   loadStylesheet: (id, base) => loadTailwindStylesheet(id, base, realRunDir),
                 });
                 customTailwindLoaded = true;
@@ -712,24 +753,21 @@ export async function executeCode({ language, code, entryFile, files, stdin = ''
                 return { path: previewEntryPath };
               }
               const resolveDir = args.resolveDir || realRunDir;
-              if (
-                resolveDir === realSandboxModules ||
-                resolveDir.startsWith(realSandboxModules + path.sep)
-              ) {
-                // Allow internal relative & dependency imports inside react/react-dom/scheduler
+              if (isInsideDir(resolveDir, realSandboxModules)) {
                 return null;
               }
               if (args.path.startsWith('./') || args.path.startsWith('../')) {
                 const candidateBase = path.resolve(resolveDir, args.path);
-                if (candidateBase !== realRunDir && !candidateBase.startsWith(realRunDir + path.sep)) {
+                if (!isInsideDir(candidateBase, realRunDir)) {
                   return { errors: [{ text: `Import path escapes workspace: "${args.path}"` }] };
                 }
                 for (const ext of resolveExts) {
                   const candidate = candidateBase + ext;
-                  if (candidate !== realRunDir && !candidate.startsWith(realRunDir + path.sep)) continue;
+                  if (!isInsideDir(candidate, realRunDir)) continue;
                   try {
-                    if (fsSync.statSync(candidate).isFile()) {
-                      return { path: candidate };
+                    const realCandidate = fsSync.realpathSync(candidate);
+                    if (isInsideDir(realCandidate, realRunDir) && fsSync.statSync(realCandidate).isFile()) {
+                      return { path: realCandidate };
                     }
                   } catch {
                     // try next extension
@@ -765,17 +803,8 @@ export async function executeCode({ language, code, entryFile, files, stdin = ''
             jsx: 'automatic',
             jsxImportSource: 'react',
             outdir: realRunDir,
-            define: {
-              'process.env.NODE_ENV': '"production"',
-            },
-            loader: {
-              '.js': 'jsx',
-              '.jsx': 'jsx',
-              '.ts': 'ts',
-              '.tsx': 'tsx',
-              '.css': 'css',
-              '.json': 'json',
-            },
+            define: { 'process.env.NODE_ENV': '"production"' },
+            loader: { '.js': 'jsx', '.jsx': 'jsx', '.ts': 'ts', '.tsx': 'tsx', '.css': 'css', '.json': 'json' },
             plugins: [sandboxResolverPlugin],
           });
         } catch (compileErr) {
@@ -825,7 +854,7 @@ export async function executeCode({ language, code, entryFile, files, stdin = ''
           stdout: '',
           stderr: `Unsupported language: '${language}'. Supported languages: c, cpp, java, python, javascript, react.`,
           exitCode: 1,
-          executionTimeMs: 0
+          executionTimeMs: 0,
         };
     }
   } catch (err) {
@@ -833,14 +862,14 @@ export async function executeCode({ language, code, entryFile, files, stdin = ''
       stdout: '',
       stderr: `Sandbox execution error: ${err.message}`,
       exitCode: 1,
-      executionTimeMs: 0
+      executionTimeMs: 0,
     };
   } finally {
-    // Ephemeral workspace cleanup
-    try {
-      await fs.rm(runDir, { recursive: true, force: true });
-    } catch (cleanErr) {
-      console.error(`Failed to clean run directory ${runDir}:`, cleanErr.message);
+    if (runDir) {
+      await fs.rm(runDir, { recursive: true, force: true }).catch((cleanErr) => {
+        console.error(`Failed to clean run directory ${runDir}:`, cleanErr.message);
+      });
     }
+    slot.release();
   }
 }

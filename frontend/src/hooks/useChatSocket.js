@@ -1,10 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import { io } from 'socket.io-client';
+import { getClerkToken } from '@/services/api';
 
 const SOCKET_URL = (import.meta.env.VITE_SOCKET_URL || (typeof window !== 'undefined' ? window.location.origin : '')).replace(/\/+$/, '');
 
-// This is the normal application Socket.IO connection. It intentionally does not
-// carry Yjs updates; document sync remains exclusively in useYjsRoom.
+// Normal application Socket.IO connection; authenticates with a fresh Clerk token on connect/reconnect.
 export function useChatSocket(roomId, displayName, userId, { onMemberUpdated, onMemberRemoved, onRoomRemoved, onCodeOutput, onRequestUpdated, onServerStatus, onFilesSynced, onFileCreated, onFileUpdated, onFileDeleted } = {}) {
   const [connected, setConnected] = useState(false);
   const [peerCount, setPeerCount] = useState(1);
@@ -18,30 +18,40 @@ export function useChatSocket(roomId, displayName, userId, { onMemberUpdated, on
 
   useEffect(() => {
     if (!roomId || !userId) return;
-    const socket = io(SOCKET_URL, { transports: ['websocket', 'polling'] });
+    const socket = io(SOCKET_URL, {
+      transports: ['websocket', 'polling'],
+      auth: (cb) => {
+        getClerkToken()
+          .then((token) => cb({ token: token || '' }))
+          .catch(() => cb({ token: '' }));
+      },
+    });
     socketRef.current = socket;
-    const onConnect = () => { 
-      setConnected(true); 
-      socket.emit('room:join', { roomId, userId }); 
+
+    const onConnect = () => {
+      setConnected(true);
+      socket.emit('room:join', { roomId });
     };
+    const onDisconnect = () => setConnected(false);
     const onCount = ({ count }) => setPeerCount(count);
-    const onMessage = message => {
+    const onMessage = (message) => {
       if (message && message.text) {
-        setMessages(previous => [...previous, { message: message.text, user: message.user, ts: message.ts }]);
+        setMessages((previous) => [...previous, { message: message.text, user: message.user, ts: message.ts }]);
       }
     };
-    const onMemberUpd = data => callbacksRef.current.onMemberUpdated?.(data);
-    const onMemberRem = data => callbacksRef.current.onMemberRemoved?.(data);
-    const onRoomRem = data => callbacksRef.current.onRoomRemoved?.(data);
-    const onCodeOut = data => callbacksRef.current.onCodeOutput?.(data);
-    const onReqUpd = data => callbacksRef.current.onRequestUpdated?.(data);
-    const onSrvStatus = data => callbacksRef.current.onServerStatus?.(data);
-    const onFilesSync = data => callbacksRef.current.onFilesSynced?.(data);
-    const onFileCreate = data => callbacksRef.current.onFileCreated?.(data);
-    const onFileUpdate = data => callbacksRef.current.onFileUpdated?.(data);
-    const onFileDelete = data => callbacksRef.current.onFileDeleted?.(data);
+    const onMemberUpd = (data) => callbacksRef.current.onMemberUpdated?.(data);
+    const onMemberRem = (data) => callbacksRef.current.onMemberRemoved?.(data);
+    const onRoomRem = (data) => callbacksRef.current.onRoomRemoved?.(data);
+    const onCodeOut = (data) => callbacksRef.current.onCodeOutput?.(data);
+    const onReqUpd = (data) => callbacksRef.current.onRequestUpdated?.(data);
+    const onSrvStatus = (data) => callbacksRef.current.onServerStatus?.(data);
+    const onFilesSync = (data) => callbacksRef.current.onFilesSynced?.(data);
+    const onFileCreate = (data) => callbacksRef.current.onFileCreated?.(data);
+    const onFileUpdate = (data) => callbacksRef.current.onFileUpdated?.(data);
+    const onFileDelete = (data) => callbacksRef.current.onFileDeleted?.(data);
 
     socket.on('connect', onConnect);
+    socket.on('disconnect', onDisconnect);
     socket.on('reconnect', onConnect);
     socket.on('room:count', onCount);
     socket.on('chat:message', onMessage);
@@ -65,6 +75,7 @@ export function useChatSocket(roomId, displayName, userId, { onMemberUpdated, on
 
     return () => {
       socket.off('connect', onConnect);
+      socket.off('disconnect', onDisconnect);
       socket.off('reconnect', onConnect);
       socket.off('room:count', onCount);
       socket.off('chat:message', onMessage);
@@ -86,7 +97,7 @@ export function useChatSocket(roomId, displayName, userId, { onMemberUpdated, on
     };
   }, [roomId, userId]);
 
-  const sendMessage = text => {
+  const sendMessage = (text) => {
     if (text?.trim() && socketRef.current) {
       socketRef.current.emit('chat:message', { roomId, user: displayName, text: text.trim() });
     }

@@ -1,5 +1,6 @@
 import express from 'express';
 import { requireAuth } from '../middleware/authMiddleware.js';
+import { rateLimit } from '../middleware/rateLimit.js';
 import {
   listFiles,
   createFile,
@@ -12,9 +13,9 @@ const router = express.Router();
 // Require authentication for all file operations
 router.use(requireAuth);
 
-router.get('/', listFiles);
-router.post('/', createFile);
-router.put('/:id', updateFile);
-router.delete('/:id', deleteFile);
+router.get('/', rateLimit({ windowMs: 60_000, max: 60 }), listFiles);
+router.post('/', rateLimit({ windowMs: 60_000, max: 30 }), createFile);
+router.put('/:id', rateLimit({ windowMs: 60_000, max: 120 }), updateFile);
+router.delete('/:id', rateLimit({ windowMs: 60_000, max: 30 }), deleteFile);
 
 export default router;

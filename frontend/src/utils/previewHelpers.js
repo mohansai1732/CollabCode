@@ -18,6 +18,8 @@ export const NON_EXECUTABLE_LANGS = new Set(['text', 'css', 'json']);
 export const REACT_ENTRY_CANDIDATES = ['app.jsx', 'app.tsx', 'main.jsx', 'main.tsx', 'index.jsx', 'index.tsx'];
 export const SERVER_ENTRY_CANDIDATES = ['server.js', 'server.ts', 'app.js', 'app.ts', 'index.js', 'index.ts'];
 
+const PREVIEW_STORAGE_PREFIX = 'collabcode:preview:';
+
 export function detectLangFromFilename(name) {
   if (!name) return null;
   const base = name.replace(/\\/g, '/').split('/').pop();
@@ -53,6 +55,20 @@ export function formatCountdown(totalSec) {
   const mins = String(Math.floor(sec / 60)).padStart(2, '0');
   const rem = String(sec % 60).padStart(2, '0');
   return `${mins}:${rem}`;
+}
+
+// Keep user-entered preview route paths strictly scoped under the live server proxy path.
+export function sanitizeServerPath(rawPath) {
+  const raw = String(rawPath || '/').trim().replace(/\\/g, '/');
+  const queryIdx = raw.indexOf('?');
+  const pathnameRaw = queryIdx !== -1 ? raw.slice(0, queryIdx) : raw;
+  const query = queryIdx !== -1 ? raw.slice(queryIdx) : '';
+
+  const segments = pathnameRaw
+    .split('/')
+    .filter((seg) => seg && seg !== '.' && seg !== '..');
+
+  return `/${segments.join('/')}${query}`;
 }
 
 export function injectServerBridgeIntoPreview(html, liveServerUrl) {
@@ -97,13 +113,13 @@ export function injectServerBridgeIntoPreview(html, liveServerUrl) {
 })();
 </script>`;
   if (html.includes('<div id="root"></div>')) {
-    return html.replace('<div id="root"></div>', `<div id="root"></div>\n  ${bridgeScript}`);
+    return html.replace('<div id="root"></div>', () => `<div id="root"></div>\n  ${bridgeScript}`);
   }
-  return html.replace('</body>', `${bridgeScript}\n</body>`);
+  return html.replace('</body>', () => `${bridgeScript}\n</body>`);
 }
 
 function previewStorageKey(roomId) {
-  return `collabcode:preview:${roomId}`;
+  return `${PREVIEW_STORAGE_PREFIX}${roomId}`;
 }
 
 export function writeCachedPreview(roomId, payload) {
@@ -126,5 +142,30 @@ export function readCachedPreview(roomId) {
     return raw ? JSON.parse(raw) : null;
   } catch {
     return null;
+  }
+}
+
+export function clearCachedPreview(roomId) {
+  if (!roomId || typeof window === 'undefined') return;
+  try {
+    window.localStorage.removeItem(previewStorageKey(roomId));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function clearAllCachedPreviews() {
+  if (typeof window === 'undefined') return;
+  try {
+    const keysToRemove = [];
+    for (let i = 0; i < window.localStorage.length; i++) {
+      const k = window.localStorage.key(i);
+      if (k && k.startsWith(PREVIEW_STORAGE_PREFIX)) {
+        keysToRemove.push(k);
+      }
+    }
+    keysToRemove.forEach((k) => window.localStorage.removeItem(k));
+  } catch {
+    // ignore storage errors
   }
 }

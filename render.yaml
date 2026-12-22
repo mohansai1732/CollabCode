@@ -55,6 +55,16 @@ services:
     rootDir: frontend
     buildCommand: npm install && npm run build
     staticPublishPath: dist
+    headers:
+      - path: /*
+        name: X-Content-Type-Options
+        value: nosniff
+      - path: /*
+        name: Referrer-Policy
+        value: no-referrer
+      - path: /*
+        name: X-Frame-Options
+        value: SAMEORIGIN
     routes:
       # SPA Rewrite: Ensures deep routes (/editor/:id, /join/:id) return index.html with HTTP 200
       - type: rewrite
