@@ -1,4 +1,4 @@
-import Editor from '@monaco-editor/react';
+﻿import Editor from '@monaco-editor/react';
 import * as Y from 'yjs';
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -12,6 +12,8 @@ import {
   Users,
   LogOut,
   ChevronLeft,
+  ChevronDown,
+  ChevronUp,
   Lock,
   Clock,
   FileCode,
@@ -119,7 +121,10 @@ export default function EditorWorkspace() {
   const [lastSaved, setLastSaved] = useState(null);
   const [chatInput, setChatInput] = useState('');
   const [awareUsers, setAwareUsers] = useState([]);
-  const [chatOpen, setChatOpen] = useState(true);
+  const [bottomHeight, setBottomHeight] = useState(140);
+  const [bottomCollapsed, setBottomCollapsed] = useState(false);
+  const [isDraggingBottom, setIsDraggingBottom] = useState(false);
+  const [chatOpen, setChatOpen] = useState(false);
   const [isSyncing, setIsSyncing] = useState(true);
   const [showPending, setShowPending] = useState(false);
   const [pendingRequests, setPendingRequests] = useState([]);
@@ -150,7 +155,70 @@ export default function EditorWorkspace() {
   const yTextObserverRef = useRef(null);
   const accessPollInFlightRef = useRef(false);
   const requestsInFlightRef = useRef(false);
+  const workspaceRef = useRef(null);
+  const lastExpandedBottomHeightRef = useRef(140);
+  const bottomDragCleanupRef = useRef(null);
   const requestRefreshTimerRef = useRef(null);
+
+  const openBottomTab = useCallback((tab) => {
+    setActiveTab(tab);
+    setBottomCollapsed(false);
+  }, []);
+
+  const toggleBottomCollapsed = useCallback(() => {
+    if (bottomCollapsed) {
+      setBottomCollapsed(false);
+      setBottomHeight((h) => (h < 72 ? lastExpandedBottomHeightRef.current : h));
+      return;
+    }
+    lastExpandedBottomHeightRef.current = bottomHeight >= 72 ? bottomHeight : 140;
+    setBottomCollapsed(true);
+  }, [bottomCollapsed, bottomHeight]);
+
+  const handleBottomDragStart = useCallback((e) => {
+    if (e.button !== undefined && e.button !== 0) return;
+    e.preventDefault();
+
+    bottomDragCleanupRef.current?.();
+
+    const startY = e.clientY;
+    const startHeight = bottomCollapsed ? 0 : bottomHeight;
+    setIsDraggingBottom(true);
+    document.body.style.cursor = 'row-resize';
+    document.body.style.userSelect = 'none';
+
+    const handlePointerMove = (moveEvent) => {
+      const deltaY = startY - moveEvent.clientY;
+      const rawHeight = startHeight + deltaY;
+      const workspaceHeight = workspaceRef.current?.clientHeight || window.innerHeight;
+      const maxBottomHeight = Math.max(180, workspaceHeight - 180);
+
+      if (rawHeight < 48) {
+        setBottomCollapsed(true);
+        return;
+      }
+
+      const clamped = Math.min(maxBottomHeight, Math.max(72, Math.round(rawHeight)));
+      setBottomCollapsed(false);
+      setBottomHeight(clamped);
+      lastExpandedBottomHeightRef.current = clamped;
+    };
+
+    const cleanup = () => {
+      window.removeEventListener('pointermove', handlePointerMove);
+      window.removeEventListener('pointerup', cleanup);
+      window.removeEventListener('pointercancel', cleanup);
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+      setIsDraggingBottom(false);
+      bottomDragCleanupRef.current = null;
+    };
+
+    bottomDragCleanupRef.current = cleanup;
+    window.addEventListener('pointermove', handlePointerMove);
+    window.addEventListener('pointerup', cleanup);
+    window.addEventListener('pointercancel', cleanup);
+  }, [bottomCollapsed, bottomHeight]);
 
   // Track chat scroll position
   const handleChatScroll = useCallback((e) => {
@@ -496,7 +564,7 @@ export default function EditorWorkspace() {
   // Handle execution output broadcasted from any collaborator in the room
   const handleRemoteCodeOutput = useCallback((data) => {
     if (!data) return;
-    setActiveTab('output');
+    openBottomTab('output');
     if (data.compileError) {
       setOutput('');
       setOutputErr(`[Compilation Error]\n${data.compileError}`);
@@ -678,6 +746,24 @@ export default function EditorWorkspace() {
     }
   }, [activeFile?.id, bindActiveFile]);
 
+  const handleEditorBeforeMount = (monacoNs) => {
+    monacoNs.editor.defineTheme('collabcode-black', {
+      base: 'vs-dark',
+      inherit: true,
+      rules: [],
+      colors: {
+        'editor.background': '#000000',
+        'editorGutter.background': '#000000',
+        'editorLineNumber.foreground': '#6e7681',
+        'editorLineNumber.activeForeground': '#e4e4e7',
+        'editor.lineHighlightBackground': '#111113',
+        'editorCursor.foreground': '#ffffff',
+        'editorWidget.background': '#111113',
+        'editorWidget.border': '#27272a',
+      },
+    });
+  };
+
   // Mount editor handler
   const handleEditorMount = (editor, monacoNs) => {
     editorRef.current = editor;
@@ -708,6 +794,7 @@ export default function EditorWorkspace() {
       if (requestRefreshTimerRef.current) {
         clearTimeout(requestRefreshTimerRef.current);
       }
+      bottomDragCleanupRef.current?.();
       if (modelRef.current) {
         modelRef.current.dispose();
         modelRef.current = null;
@@ -923,7 +1010,7 @@ export default function EditorWorkspace() {
   const handleRun = async () => {
     try {
       setRunning(true);
-      setActiveTab('output');
+      openBottomTab('output');
       setOutput('Dispatching to isolated execution sandbox...\n');
       setOutputErr('');
 
@@ -1109,7 +1196,7 @@ export default function EditorWorkspace() {
   }
 
   return (
-    <div className="flex h-screen flex-col bg-[#f3f3f5] text-[#262626]">
+    <div ref={workspaceRef} className="flex h-screen flex-col overflow-hidden bg-[#f3f3f5] text-[#262626]">
       <header className="flex items-center gap-4 border-b border-[#e2e2e6] bg-[#ffffff] px-6 py-3 shadow-2xs">
         <Link to="/dashboard" className="flex items-center gap-2 text-[#525252] hover:text-[#262626] transition-colors">
           <ChevronLeft className="w-5 h-5" />
@@ -1236,9 +1323,9 @@ export default function EditorWorkspace() {
         </div>
       </header>
 
-      <PanelGroup direction="horizontal" className="flex-1">
+      <PanelGroup direction="horizontal" className="flex-1 min-h-0">
         {/* Left Side: Multi-File Explorer & Collaborators */}
-        <Panel defaultSize={20} minSize={15} className="border-r border-[#dfdfe4] bg-[#efeff2]">
+        <Panel id="files-panel" order={1} defaultSize={20} minSize={15} className="border-r border-[#dfdfe4] bg-[#efeff2]">
           <div className="flex flex-col h-full">
 
             {/* Multi-File Explorer Section */}
@@ -1400,14 +1487,14 @@ export default function EditorWorkspace() {
         <PanelResizeHandle className="w-px bg-[#dcdce0] hover:bg-[#262626] transition-colors" />
 
         {/* Middle: Editor */}
-        <Panel defaultSize={chatOpen ? 55 : 80}>
-          <div className="h-full relative bg-[#ffffff]">
+        <Panel id="editor-panel" order={2} defaultSize={chatOpen ? 55 : 80} minSize={30}>
+          <div className="h-full relative bg-[#000000]">
             {/* Autosave Indicator Overlay */}
             {(isSaving || lastSaved) && (
-              <div className="absolute top-2 right-6 z-50 px-2 py-1 bg-[#ffffff]/95 backdrop-blur border border-[#e2e2e6] rounded-lg text-[10px] uppercase font-bold tracking-wider text-[#525252] flex items-center gap-1.5 shadow-xs animate-in fade-in zoom-in duration-200">
+              <div className="absolute top-2 right-6 z-50 px-2 py-1 bg-[#18181b]/95 backdrop-blur border border-[#27272a] rounded-lg text-[10px] uppercase font-bold tracking-wider text-[#d4d4d8] flex items-center gap-1.5 shadow-xs animate-in fade-in zoom-in duration-200">
                 {isSaving ? (
                   <>
-                    <div className="w-2 h-2 rounded-full border-2 border-[#262626] border-t-transparent animate-spin" />
+                    <div className="w-2 h-2 rounded-full border-2 border-[#e4e4e7] border-t-transparent animate-spin" />
                     Saving...
                   </>
                 ) : (
@@ -1420,10 +1507,12 @@ export default function EditorWorkspace() {
             )}
             <Editor
               height="100%"
-              theme="light"
+              theme="collabcode-black"
               language={activeLanguage}
+              beforeMount={handleEditorBeforeMount}
               onMount={handleEditorMount}
               options={{
+                automaticLayout: true,
                 minimap: { enabled: false },
                 fontSize: 14,
                 padding: { top: 28, bottom: 20 },
@@ -1440,7 +1529,7 @@ export default function EditorWorkspace() {
         {chatOpen && (
           <>
             <PanelResizeHandle className="w-px bg-[#dcdce0] hover:bg-[#262626] transition-colors" />
-            <Panel defaultSize={25} minSize={20} className="bg-[#f3f3f5] border-l border-[#e2e2e6]">
+            <Panel id="chat-panel" order={3} defaultSize={25} minSize={20} className="bg-[#f3f3f5] border-l border-[#e2e2e6]">
               <div className="flex flex-col h-full">
                 <div className="p-4 border-b border-[#e2e2e6] bg-[#ffffff] flex items-center justify-between">
                   <div className="flex items-center gap-2">
@@ -1490,37 +1579,74 @@ export default function EditorWorkspace() {
       </PanelGroup>
 
       {/* Footer: Terminal / Input Tabs */}
-      <div className="h-56 bg-[#f7f7f8] border-t border-[#dfdfe4] flex flex-col">
+      <div className="shrink-0 bg-[#f7f7f8] flex flex-col">
+        {/* Vertical Drag Handle */}
+        <div
+          role="separator"
+          aria-orientation="horizontal"
+          aria-label="Resize bottom panel"
+          onPointerDown={handleBottomDragStart}
+          onDoubleClick={toggleBottomCollapsed}
+          title="Drag up or down to resize (double-click to toggle)"
+          className="h-2 bg-[#ececef] hover:bg-[#dfdfe4] border-t border-[#dcdce0] cursor-row-resize flex items-center justify-center group select-none touch-none transition-colors"
+        >
+          <div className="w-10 h-1 rounded-full bg-[#c4c4cc] group-hover:bg-[#525252] transition-colors" />
+        </div>
+
         {/* Tab Bar */}
-        <div className="flex items-center px-4 bg-[#ececef] border-b border-[#dcdce0]">
-          <button
-            onClick={() => setActiveTab('input')}
-            className={`px-4 py-2 text-xs font-semibold uppercase tracking-wider border-b-2 transition-colors cursor-pointer ${activeTab === 'input'
-              ? 'border-[#262626] text-[#262626] bg-[#ffffff]'
-              : 'border-transparent text-[#6e6e73] hover:text-[#262626] hover:bg-[#f4f4f6]'
-              }`}
-          >
-            Input
-          </button>
-          <button
-            onClick={() => setActiveTab('output')}
-            className={`px-4 py-2 text-xs font-semibold uppercase tracking-wider border-b-2 transition-colors cursor-pointer ${activeTab === 'output'
-              ? 'border-[#262626] text-[#262626] bg-[#ffffff]'
-              : 'border-transparent text-[#6e6e73] hover:text-[#262626] hover:bg-[#f4f4f6]'
-              }`}
-          >
-            Terminal Output
-          </button>
+        <div className="shrink-0 flex items-center px-4 bg-[#ececef] border-b border-[#dcdce0]">
+          {[
+            { id: 'input', label: 'Input' },
+            { id: 'output', label: 'Terminal Output' },
+          ].map((tab) => {
+            const isSelected = activeTab === tab.id && !bottomCollapsed;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => openBottomTab(tab.id)}
+                className={`px-4 py-2 text-xs font-semibold uppercase tracking-wider border-b-2 transition-colors cursor-pointer ${isSelected
+                  ? 'border-[#262626] text-[#262626] bg-[#ffffff]'
+                  : 'border-transparent text-[#6e6e73] hover:text-[#262626] hover:bg-[#f4f4f6]'
+                  }`}
+              >
+                {tab.label}
+              </button>
+            );
+          })}
 
           <div className="ml-auto flex items-center gap-3">
             <span className="text-[#6e6e73] text-[10px] uppercase font-mono">{activeFile?.filename || 'No File'}</span>
             {output && <span className="text-[#16a34a] text-xs lowercase font-bold">Success</span>}
             {outputErr && <span className="text-[#dc2626] text-xs lowercase font-bold">Error</span>}
+            <button
+              type="button"
+              onClick={toggleBottomCollapsed}
+              title={bottomCollapsed ? 'Move panel up' : 'Move panel down'}
+              aria-label={bottomCollapsed ? 'Move panel up' : 'Move panel down'}
+              aria-expanded={!bottomCollapsed}
+              className="inline-flex items-center gap-1 text-[11px] font-medium text-[#525252] hover:text-[#262626] px-2 py-0.5 rounded border border-[#d4d4d8] bg-[#ffffff] hover:bg-[#f4f4f6] cursor-pointer transition-colors"
+            >
+              {bottomCollapsed ? (
+                <>
+                  <ChevronUp className="w-3.5 h-3.5" />
+                  Up
+                </>
+              ) : (
+                <>
+                  <ChevronDown className="w-3.5 h-3.5" />
+                  Down
+                </>
+              )}
+            </button>
           </div>
         </div>
 
         {/* Tab Content */}
-        <div className="flex-1 overflow-hidden relative">
+        <div
+          className={`relative overflow-hidden ${isDraggingBottom ? '' : 'transition-[height] duration-150 ease-out'}`}
+          style={{ height: bottomCollapsed ? 0 : `${bottomHeight}px` }}
+        >
           {activeTab === 'input' && (
             <textarea
               className="absolute inset-0 w-full h-full bg-[#f7f7f8] text-[#262626] placeholder-[#9a9aa0] text-sm p-4 outline-none resize-none font-mono custom-scrollbar"
