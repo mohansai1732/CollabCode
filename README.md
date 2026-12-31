@@ -13,7 +13,7 @@
   - Follow each participant's active file and live cursor selection directly inside Monaco Editor.
   - Discuss changes side-by-side in the room chat panel.
   - Provide custom `stdin` and run C, C++, Java, Python, or JavaScript together—automatically broadcasting compilation errors, runtime output, exit codes, and execution timing to everyone in the room.
-- **Controlled Shared Coding Sessions:** Hosts can review and approve/reject join requests before granting workspace access, mute or unmute collaborators into read-only mode, or remove participants when needed.
+- **Controlled Shared Coding Sessions:** Hosts can review and approve/reject join requests before granting workspace access, mute or unmute collaborators into read-only mode, or remove participants when needed..
 
 ---
 
